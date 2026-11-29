@@ -1,31 +1,39 @@
 {
  "meta": {
   "tool": "cce-code-health",
-  "version": "0.3.0",
+  "version": "0.4.1.dev51+g5c15fd946",
   "backends": {
    "complexipy": "8.3.0",
    "lizard": "1.26.0"
   },
   "profile": "python@0",
   "profiles": {
-   "cpp": "cpp@1"
+   "cpp": "cpp@2"
   },
-  "config": "trial:.codehealth/config.toml",
-  "repo": "coupling-ratchet",
-  "ref": "77ff94d8f33c34cdc8211ac36e3b70ecf0a9fb47",
+  "config": "e3e47a5e93bd24cf4e3c06700f6ccbcf540bb694:.codehealth/config.toml",
+  "repo": "coupling-cpp2",
+  "ref": "e3e47a5e93bd24cf4e3c06700f6ccbcf540bb694",
   "schema": 1
  },
  "totals": {
   "files": 8,
   "functions": 83,
   "nloc": 1420,
-  "debt": 145.9,
-  "debt_per_kloc": 102.75,
+  "debt": 123.4,
+  "debt_per_kloc": 86.9,
   "health": 8.66,
   "functions_with_debt": 17,
   "brain_functions": 0,
   "file_smells": 1,
-  "errors": 0
+  "errors": 0,
+  "headline": {
+   "score": 6.03,
+   "debt": 64.0,
+   "fn_nloc": 486,
+   "debt_per_kloc": 131.69,
+   "k": 260.0,
+   "exclude_zones": []
+  }
  },
  "files": {
   "examples/fluidized_bed.py": {
@@ -1177,7 +1185,7 @@
    "path": "src/coupling_kernels.hpp",
    "nloc": 265,
    "error": null,
-   "debt": 70.5,
+   "debt": 48.75,
    "file_smells": [
     "duplication"
    ],
@@ -1390,9 +1398,9 @@
      "nesting": 0,
      "params": 24,
      "captures": 0,
-     "debt": 19.0,
+     "debt": 8.5,
      "debt_parts": {
-      "params": 19.0
+      "params": 8.5
      },
      "brain": false,
      "zone": "device"
@@ -1425,9 +1433,9 @@
      "nesting": 0,
      "params": 25,
      "captures": 0,
-     "debt": 20.0,
+     "debt": 8.75,
      "debt_parts": {
-      "params": 20.0
+      "params": 8.75
      },
      "brain": false,
      "zone": "device"
@@ -1460,7 +1468,7 @@
    "path": "src/drag.hpp",
    "nloc": 84,
    "error": null,
-   "debt": 13.0,
+   "debt": 12.25,
    "file_smells": [],
    "dup_fraction": 0.0,
    "dup_lines": 0,
@@ -1510,10 +1518,10 @@
      "nesting": 2,
      "params": 11,
      "captures": 0,
-     "debt": 11.0,
+     "debt": 10.25,
      "debt_parts": {
       "ccn": 5.0,
-      "params": 6.0
+      "params": 5.25
      },
      "brain": false,
      "zone": "device"
@@ -1537,20 +1545,22 @@
    "nloc": 1071,
    "health": 9.03,
    "file_smells": 0,
-   "errors": 0
+   "errors": 0,
+   "score": 9.32
   },
   "device": {
    "functions": 19,
    "fn_nloc": 321,
-   "debt": 83.5,
-   "debt_per_kloc": 260.12,
+   "debt": 61.0,
+   "debt_per_kloc": 190.03,
    "functions_with_debt": 13,
    "brain_functions": 0,
    "files": 2,
    "nloc": 349,
    "health": 7.53,
    "file_smells": 1,
-   "errors": 0
+   "errors": 0,
+   "score": 4.81
   },
   "host": {
    "functions": 0,
@@ -1563,7 +1573,8 @@
    "nloc": 0,
    "health": 10.0,
    "file_smells": 0,
-   "errors": 0
+   "errors": 0,
+   "score": null
   }
  }
 }
