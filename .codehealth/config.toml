@@ -18,7 +18,7 @@ schema = 1
 # user = Python and binding TUs, device = Kokkos kernels, host = the rest. Ratchet: .codehealth/ratchet.sh.
 [profiles]
 python = "python@0"
-cpp = "cpp@1"
+cpp = "cpp@2"
 
 [scope]
 include = ["*"]
