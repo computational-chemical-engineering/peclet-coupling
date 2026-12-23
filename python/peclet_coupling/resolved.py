@@ -104,11 +104,12 @@ class ResolvedCfdDem:
         is never stepped or given forces/torques; only the (static) hydrodynamic load is computed
         each `step()`.
     buoyancy : bool, default True
-        If `True` and `rho_p` is given, only the net buoyant force `(rho_p - rho) * V * gravity` is
-        added, on the assumption that the fluid's pressure field already carries the hydrostatic
-        part. If `False` and `rho_p` is given, the full body force `rho_p * V * gravity` is added
-        instead (for a setup with no hydrostatic pressure gradient in the fluid, e.g. the usual
-        periodic box with no gravity in the fluid equations).
+        Whether this driver supplies the buoyancy. If `True` and `rho_p` is given, the net weight
+        `(rho_p - rho) * V * gravity` is added: right for a fluid WITHOUT gravity in its equations
+        (the usual periodic box), whose pressure has no hydrostatic part. If `False` and `rho_p` is
+        given, the full weight `rho_p * V * gravity` is added: right when the fluid carries gravity
+        (e.g. as a body force `rho * gravity` in a closed tank), because the hydrodynamic force then
+        already contains the buoyancy and `True` would count it twice.
     apply_torque : bool, default False
         If `True`, the reaction torque is also handed to DEM (`set_external_torques`). Off by
         default because DEM assigns a default inverse inertia unrelated to a grain's physical size,
@@ -178,9 +179,9 @@ class ResolvedCfdDem:
         shape `(n, 3)`, in the caller's physical force units (a pure identity with `flow`'s own
         units). `force_method="reaction"` (default): the exactly momentum-conservative discrete
         reaction. `force_method="traction"`: the reconstructed surface-traction integral, which
-        under-reads the drag by a measured ~29%. Excludes gravity/buoyancy -- those are added to a
-        local copy before being handed to DEM, not reflected back here. Zero before the first
-        `step()`; reflects only the most recent step."""
+        under-reads the drag by a measured ~29%. Contains the buoyancy only when the fluid carries
+        gravity; what `rho_p` / `buoyancy` add goes to a local copy handed to DEM and is not
+        reflected back here. Zero before the first `step()`; reflects only the most recent step."""
         self.last_torque = np.zeros((self.n, 3))
         """The hydrodynamic reaction torque on each grain from the most recent `step()`: a NumPy
         array of shape `(n, 3)`, world-frame, in the caller's physical torque units. Always computed
@@ -280,11 +281,11 @@ class ResolvedCfdDem:
             return
         F = self.last_force.copy()
         if self.buoyancy and self.rho_p is not None:
-            # The resolved traction already contains the hydrostatic part of the pressure field, so
-            # what is added here is only the BODY force on the grain itself. Net gravity on a grain
-            # of density rho_p displacing rho is (rho_p - rho) V g when the fluid carries the
-            # hydrostatic gradient; when it does not (the usual periodic set-up, no gravity in the
-            # fluid), the full rho_p V g applies. buoyancy=False selects the latter.
+            # For a fluid WITHOUT gravity in its equations (the usual periodic set-up): its pressure
+            # has no hydrostatic part, so the hydrodynamic force lacks the buoyancy and the net
+            # weight (rho_p - rho) V g is added here. When the fluid carries gravity, the
+            # hydrodynamic force already contains the buoyancy -rho V g, and only the weight
+            # rho_p V g is due: buoyancy=False selects that.
             V = 4.0 / 3.0 * np.pi * self.radius**3
             F += (self.rho_p - self.rho) * V * self.gravity
         elif self.rho_p is not None:
