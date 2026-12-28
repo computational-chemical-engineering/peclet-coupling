@@ -74,6 +74,13 @@ the fluid solve becomes `(ρ/dt + β)u = … + β u_p` — unconditionally stabl
 side stays explicit (fine for moving particles at moderate β). `implicit_drag=False` selects the
 explicit `−F/Vcell` feedback (dilute only).
 
+**Gas and grains exchange the same momentum.** flow keeps each velocity component on its own cell face and
+takes the drag there with the mean β of the two cells. The drag law therefore sees, with the weights that
+deposit β, the mean of the two faces of a cell (on `SolverColocated` the cell's own velocity), and the
+grains get exactly what the gas loses at that velocity. What is left is the lag of the semi-implicit scheme:
+the gas pays with its velocity at the end of the step, the grains get that of its start. It is of first
+order in `fluid_dt` and vanishes in a steady state.
+
 ### Two fluid modes
 
 - **`porous=True` — volume-averaged (use this for beds).** The fluid solves the full volume-averaged
@@ -148,6 +155,10 @@ Both cases pass identically on **host-openmp and CUDA (RTX 5080)**:
   superficial velocity U (reduced over ranks) lands on the Ergun curve to **0.0 %** and is
   **bit-identical at np=1/2/4** — the distributed deposition + fold + solve reproduce the coupled
   physics exactly.
+- **`test_mpi_momentum_exchange.py`** — gas and grains exchange the same momentum: the drag on uniform and
+  uneven fixed beds is the pressure drop times the area to **2e-5** along x, y and z (0.984 to 1.014 before
+  December 2026), on np = 1/2/4; the balance of one evaluation with walls, an immersed solid, both drag
+  forms, `porous` or not, and the cell-centered solver to 1e-6; a closed box with falling grains.
 - P2G/G2P conservation + the gather/scatter adjoint identity: `core` `test_particle_grid` (host + CUDA).
 
 ## Multi-rank coupling
