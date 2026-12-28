@@ -748,8 +748,11 @@ class CfdDem:
         finally advance the fluid one step.
 
         Takes no arguments and returns nothing; results are read back afterwards from `last_drag`,
-        `last_slip` and `last_eps`.
+        `last_slip` and `last_eps`. Raises RuntimeError if DEM is to move under its gravity with 0
+        velocity iterations (`dem.set_solver_iterations`).
         """
+        if self.move_particles:
+            _checks.velocity_solve("CfdDem", self.dem)
         # Multi-rank moving particles: migrate ownership onto flow's grid partition BEFORE depositing,
         # so every owned particle sits in this rank's block (the substeps only drift it by < a ghost
         # band, corrected at the next step's migrate). Static bed / single-rank: no migration.

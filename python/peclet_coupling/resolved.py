@@ -262,9 +262,12 @@ class ResolvedCfdDem:
         the applied force/torque constant over them.
 
         Takes no arguments and returns nothing; results are read back from `last_force`,
-        `last_torque`, and, in traction mode, `last_force_pressure` / `last_force_viscous`.
+        `last_torque`, and, in traction mode, `last_force_pressure` / `last_force_viscous`. Raises
+        RuntimeError if DEM is to move under its gravity with 0 velocity iterations
+        (`dem.set_solver_iterations`).
         """
         if self.move_particles:
+            _checks.velocity_solve("ResolvedCfdDem", self.dem)
             self._push_motion()
             self.flow.rebuild_geometry()
         self.flow.step()

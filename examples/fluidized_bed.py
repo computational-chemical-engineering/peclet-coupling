@@ -137,6 +137,7 @@ def build(P, comm=None):
     d.initialize_shape('sphere', radius=rp)      # radius rp directly (SI-style: the DEM
     d.set_domain(extent=P.extent, periodic=(False, False, False))  # sizes its halo band from the actual grain radius)
     d.set_gravity((0.0, 0.0, -P.g))
+    d.set_solver_iterations(10, 8)  # with 0 velocity iterations, the default, resting grains gain g t
     d.set_material_params(P.e_pp, 0.0, P.mu_pp)
     d.set_dt(P.fluid_dt / P.dem_substeps)
     wall = build_wall_sdf(capped_cylinder_wall_sdf(P), ((0, 0, 0), P.extent), resolution=64)

@@ -163,6 +163,19 @@ def undistributed(who, flow, dem):
             "or use the unresolved driver CfdDem, which is parallel.")
 
 
+def velocity_solve(who, dem):
+    """dem solves for velocities when gravity acts in it. Checked at every step, because both are
+    settings of dem that may come after the driver; a dem that does not tell its iteration counts
+    (before `solver_iterations`) is not checked."""
+    counts = getattr(dem, "solver_iterations", None)
+    if counts is not None and counts[1] == 0 and any(dem.gravity):
+        raise RuntimeError(
+            f"{who}: dem carries gravity but its velocity solve is off (0 velocity iterations, its "
+            "default): the velocity of grains that rest on others then grows as g t, and the fluid "
+            "sees grains that fall. Call dem.set_solver_iterations(pos, vel) with vel > 0, for "
+            "example (10, 8).")
+
+
 def radius(who, value, n):
     """A scalar finite and > 0, or an (n,) array of such values (one per particle)."""
     if np.isscalar(value):
