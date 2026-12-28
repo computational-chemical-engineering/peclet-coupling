@@ -388,6 +388,7 @@ class CfdDem:
         self._setBlockOrigin(bo)
         nx, ny, nz = flow.cells  # LOCAL block dims under MPI
         self.nx, self.ny, self.nz = nx, ny, nz
+        self._outer_faces = False  # flow has not written the outer faces of this block yet
         self.ex, self.ey, self.ez = nx + 2 * self.g, ny + 2 * self.g, nz + 2 * self.g
         # Smoothing under MPI: a local block face that is an INTERIOR rank boundary is not a wall —
         # the diffusion sweep must read the halo ghost there (bit set), while faces on the GLOBAL
@@ -558,11 +559,12 @@ class CfdDem:
         wrapped or the neighbor's cell, the cell at the boundary itself on a non-periodic side. The upper
         face of the last cell is a ghost of flow. On a periodic or rank side the exchange fills it. On a
         non-periodic side the exchange would wrap it to the opposite side, so the value that flow left
-        there (wall, inflow or outflow) is taken before."""
+        there (wall, inflow or outflow) is taken before; until flow has made a step on this block it has
+        left none, and the wrapped value stands in."""
         g, dims, gdims = self.g, (self.nx, self.ny, self.nz), (self.gnx, self.gny, self.gnz)
         faces = [self._fv(name) for name in _FACE_VELOCITY]
         outer = {a: faces[a][_sl(a, dims[a] + g)].copy() for a in range(3)
-                 if self._staggered and not self.periodic[a] and self._blo[a] + dims[a] == gdims[a]}
+                 if self._outer_faces and not self.periodic[a] and self._blo[a] + dims[a] == gdims[a]}
         for name in _FACE_VELOCITY:
             self._diag.exchange_field(name)
         cells = [self._fv(name) for name in _CELL_VELOCITY] if self.mpi else self._ucell
@@ -831,6 +833,7 @@ class CfdDem:
             else:
                 self.dem.step(self.dem_substeps)  # dt comes from set_dt (dem 1.0.0)
         self.flow.step()
+        self._outer_faces = self._staggered
 
     def rebalance(self, gamma=_GAMMA):
         """Dynamic co-rebalancing (multi-rank only). Build ONE weight field over the global grid --

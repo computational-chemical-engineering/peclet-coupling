@@ -217,6 +217,26 @@ def test_a_grain_in_a_cell_center_sees_the_mean_of_the_two_faces(cls):
         assert np.abs(c.last_slip[:, a] - field[tuple(cell.T)]).max() <= 1e-4
 
 
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+@pytest.mark.parametrize("steps", (0, 2))
+@pytest.mark.parametrize("inflow", (False, True))
+def test_a_uniform_gas_is_seen_as_such_everywhere(inflow, steps):
+    """Also before the first step, when the gas is an initial field and flow has not set its outlet face."""
+    cells, w = (8, 8, 12), 0.37
+    s = gas(cells, 0.1, [("-z", "inflow", (0.0, 0.0, w)), ("+z", "outflow", (0.0, 0.0, 0.0))] if inflow else [])
+    s.set_velocity(2, np.asfortranarray(np.full(s.cells, w)))
+    periodic = (True, True, not inflow)
+    pos = np.random.default_rng(1).uniform(0.0, 1.0, (400, 3)) * cells
+    c = CfdDem(s, grains(s, cells, pos, periodic, 1e-6)[0], fluid_dt=0.1, mu=MU, rho=RHO, radius=1e-6,
+               drag="stokes", periodic=periodic, move_particles=False)
+    for _ in range(steps):
+        c.step()
+    at, vel = c._particles()
+    c._update_void_fraction(at)
+    c._compute_forces(at, vel)
+    assert largest(c.last_slip - np.float32([0.0, 0.0, w])) <= (1e-7 if steps == 0 else 1e-5)
+
+
 # ---- a closed box ---------------------------------------------------------------------------------
 
 def closed_box(dt=0.1, steps=200, porous=False, implicit_drag=True, gravity=0.01, mu=0.01):
