@@ -1,0 +1,16 @@
+# Accepted code-health ratchet failures (.codehealth/ratchet.sh, rule 2). Read .codehealth/README.md first.
+#
+# An entry accepts one failure of the change that adds it: the ratchet counts only entries whose `id` is not in
+# the base's copy of this file, so an exception is spent by that change and then stays here as the record.
+# Never edit or delete an old entry; a new failure needs a new entry with a new id.
+#
+#   [[exception]]
+#   id = "2027-01-flow-scalar-reactions"      # unique in this file
+#   kind = "debt"                             # "debt" | "brain" | "smell"
+#   zone = "host"                             # "user" | "host" | "device"
+#   max_rise = 12.5                           # kind = "debt": the accepted rise of that zone over the touched files
+#   # name = "scalarBudget"                   # kind = "brain": the function; kind = "smell": the file path
+#   reason = "one sentence a reader accepts"
+#   approved = "Desk card flow-scalar-land, 2027-01-04"   # card id, or owner session + date; never empty
+#
+# No entries yet.
