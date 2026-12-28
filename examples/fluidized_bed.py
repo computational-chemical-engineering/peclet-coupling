@@ -13,13 +13,30 @@ Demonstrates every requested ingredient of an unresolved point-particle fluidize
     at 0.8), with VOLUME-WEIGHTED porosity (trilinear solid-volume deposition -> void fraction).
 
 Runs on device (Kokkos: OpenMP / CUDA / HIP) and is MPI-parallel: pass the same flow/dem decomposition
-and CfdDem runs the distributed deposit-fold + gather + distributed DEM step (see run_mpi below).
+and CfdDem runs the distributed deposit-fold + gather + distributed DEM step (see build).
 
     python fluidized_bed.py                 # single process (OpenMP or CUDA build)
     mpirun -np 4 python fluidized_bed.py    # 4 ranks (needs the PECLET_*_MPI modules)
+    python fluidized_bed.py --sweep         # the fluidization curve (six runs)
 
-Output: the bed height vs time -- it rises (the bed expands / fluidizes) once U exceeds the minimum
-fluidization velocity.
+Output: the height of the bed, the drag on the grains over their weight, and the part of the weight that
+floor and walls carry. Well below the minimum fluidization velocity (U_mf, about 0.25 m/s here) the bed is
+packed and keeps its height; above it the bed expands and slugs, and its height goes up and down. --sweep:
+
+    U/U_mf            0     0.5   1.0   1.5   2.0   2.5
+    bed height [mm]   5.4   5.6   6.3   7.6   9.1   9.8
+    drag/weight       0.01  0.66  0.74  0.72  0.79  0.85
+
+What to expect of the drag: the vessel is narrow, 5 cells or 25 grains wide, and the bed only 3 cells high.
+In the mean the gas carries 78 % of the weight, the distributor 20 % and the friction of the side wall 2 %
+(measured inside dem over 0.3 s); together they are the weight. The part on the distributor belongs to the
+lowest grains and does not grow with the bed: with periodic sides (0.1 mm grains) it was 9 % for a bed of 5
+cells and 5 % for one of 10. A cylinder this narrow also takes in less gas than the inflow velocity times its
+cross-section: 82 % here, 99 % at a radius of 8 cells.
+
+The numbers of this example before December 2026 (dp 0.2, mu 0.05, g 2e-3, rho_p 40, U 0.08 to 0.30 in
+units of their own) did not describe a fluidized bed: the minimum fluidization velocity is 5.3e-5 and a
+single grain falls at 3.5e-3, so the gas was 1500 times too fast and threw the grains against the lid.
 """
 import numpy as np
 import peclet.flow
@@ -32,36 +49,47 @@ from peclet.coupling import CfdDem
 
 
 # ----------------------------------------------------------------------------------------------------
-# parameters. PHYSICAL UNITS: flow and dem share one consistent unit system, the fluid solver is
-# built on a physical box (Solver(cells, extent=...)) and CfdDem takes the cell size from
-# `flow.spacing` -- no length below is stated in cells. (The mesh happens to have unit cells,
-# extent/cells = 1, so a run with the pre-1.0 cell-unit numbers is reproduced bit for bit.)
-# The bed sits in a box, cylinder axis along z.
+# Parameters, in SI units: flow and dem share one consistent unit system, the fluid solver is built on
+# a physical box (Solver(cells, extent=...)) and CfdDem takes the cell size from `flow.spacing`.
+# The bed sits in a box, cylinder axis along z. Glass beads of 0.5 mm in air.
 # ----------------------------------------------------------------------------------------------------
 class Params:
-    cells = (8, 8, 18)    # the mesh: 8x8 lateral, a tall column (bed + freeboard)
-    extent = (8.0, 8.0, 18.0)   # the box (length units)
-    R = 2.5               # vessel radius
-    H_wall = 12.0         # particle containment wall height (< the box height, so the gas has a freeboard)
-    dp = 0.2              # particle diameter -> cell size / dp = 5 (unresolved CFD-DEM)
-    n_bed = 3.0           # initial loose-bed height
-    solid_frac = 0.45     # initial packing solid fraction (settles into a packed bed)
+    cells = (8, 8, 20)    # the mesh: 8x8 lateral, a tall column (plenum + bed + freeboard)
+    extent = (0.020, 0.020, 0.050)   # the box: cells of 2.5 mm
+    R = 6.25e-3           # vessel radius
+    z_floor = 5.0e-3      # the distributor: a floor for the grains, invisible to the gas. It lies two
+    #                       cells above the inflow face, where the void fraction must be 1 (see build)
+    z_lid = 0.045         # the lid that keeps grains in (below the outflow, so the gas has a freeboard)
+    dp = 5.0e-4           # particle diameter -> cell size / dp = 5 (unresolved CFD-DEM)
+    n_bed = 7.5e-3        # height of the initial loose packing
+    solid_frac = 0.45     # its solid fraction (it settles into a packed bed)
 
-    rho_g = 1.0           # gas density
-    mu_g = 0.05           # gas viscosity
-    rho_p = 40.0          # particle density (rho_p >> rho_g, like sand in air)
-    g = 2.0e-3            # gravity
-    U_in = 0.25           # superficial inflow velocity (> U_mf -> fluidizes)
+    rho_g = 1.2           # gas density
+    mu_g = 1.8e-5         # gas viscosity
+    rho_p = 2500.0        # particle density
+    g = 9.81              # gravity
+    U_in = 0.45           # superficial inflow velocity, 1.8 U_mf (minimum_fluidization_velocity)
 
     e_wall = 0.7          # particle-wall restitution (bouncy distributor != 1)
     mu_wall = 0.3         # particle-wall friction
     e_pp = 0.8            # particle-particle restitution
     mu_pp = 0.2           # particle-particle friction
 
-    fluid_dt = 0.05
-    dem_substeps = 20
-    steps = 120
+    fluid_dt = 5.0e-4     # short against the drag's response time of the grains (about 0.02 s in the bed)
+    dem_substeps = 10
+    steps = 750
+    skip = 150            # the start, left out of the means: the packing settles and the gas lifts it
     porous = True   # volume-averaged continuity d(eps)/dt+div(eps u)=0 (proper unresolved CFD-DEM)
+
+
+def minimum_fluidization_velocity(P, eps=0.42):
+    """The superficial velocity at which the Ergun pressure drop of a packed bed with void fraction
+    `eps` carries the weight of the grains. Choose U_in against it: far above it, and above the
+    terminal velocity of one grain, the gas blows the bed away instead of fluidizing it."""
+    a = 1.75 * P.rho_g / (P.dp * eps ** 3)
+    b = 150.0 * P.mu_g * (1.0 - eps) / (P.dp ** 2 * eps ** 3)
+    c = (P.rho_p - P.rho_g) * P.g
+    return (-b + np.sqrt(b * b + 4.0 * a * c)) / (2.0 * a)
 
 
 def cylinder_flow_sdf(P, s):
@@ -76,18 +104,19 @@ def cylinder_flow_sdf(P, s):
 
 def capped_cylinder_wall_sdf(P):
     """Particle wall f(points)->distance, >0 in the void where grains live: inside radius R, above the
-    distributor (z>0), below the containment lid (z<H_wall)."""
+    distributor, below the containment lid."""
     cx, cy = P.extent[0] / 2.0, P.extent[1] / 2.0
 
     def f(pts):
         rad = np.sqrt((pts[:, 0] - cx) ** 2 + (pts[:, 1] - cy) ** 2)
-        return np.minimum.reduce([P.R - rad, pts[:, 2] - 0.0, P.H_wall - pts[:, 2]])
+        return np.minimum.reduce([P.R - rad, pts[:, 2] - P.z_floor, P.z_lid - pts[:, 2]])
 
     return f
 
 
 def initial_packing(P, rp):
-    """Loose sphere positions inside the vessel, z in (rp, n_bed]; settles into a packed bed."""
+    """Loose sphere positions inside the vessel, up to n_bed above the distributor; they settle into a
+    packed bed."""
     cx, cy = P.extent[0] / 2.0, P.extent[1] / 2.0
     vol_bed = np.pi * P.R ** 2 * P.n_bed
     vp = (4.0 / 3.0) * np.pi * rp ** 3
@@ -96,7 +125,8 @@ def initial_packing(P, rp):
     pos = np.empty((npart, 3), np.float32)
     n = 0
     while n < npart:                                   # rejection-sample inside the cylinder
-        c = rng.uniform([cx - P.R, cy - P.R, rp], [cx + P.R, cy + P.R, P.n_bed], size=(npart, 3))
+        c = rng.uniform([cx - P.R, cy - P.R, P.z_floor + rp],
+                        [cx + P.R, cy + P.R, P.z_floor + P.n_bed], size=(npart, 3))
         ok = (c[:, 0] - cx) ** 2 + (c[:, 1] - cy) ** 2 < (P.R - rp) ** 2
         c = c[ok]
         take = min(len(c), npart - n)
@@ -162,7 +192,7 @@ def build(P, comm=None):
 
     cpl = CfdDem(s, d, fluid_dt=P.fluid_dt, mu=P.mu_g, rho=P.rho_g, radius=rp, drag="gidaspow",
                  dem_substeps=P.dem_substeps, periodic=(False, False, False),
-                 move_particles=True, porous=P.porous)
+                 move_particles=True, porous=P.porous, gravity=(0.0, 0.0, -P.g))
     return s, d, cpl, npart
 
 
@@ -171,54 +201,68 @@ def _np(a):
     return a.get() if hasattr(a, "get") and type(a).__module__.startswith("cupy") else np.asarray(a)
 
 
-def bed_height(cpl, comm=None):
-    """95th-percentile particle height (the top of the bed) -- rises when the bed fluidizes. Uses the
-    driver's device-safe position getter (dem's host copy getter breaks after a resizing step on CUDA)."""
-    try:
-        z = _np(cpl._particles()[0])[:, 2]
-        h = float(np.percentile(z, 95)) if z.size else 0.0
-    except Exception:
-        h = 0.0
+def bed_height(d, P, comm=None):
+    """95th-percentile height of the grains above the distributor (the top of the bed)."""
+    z = np.asarray(d.get_positions())[:, 2]
     if comm is not None:
-        h = comm.allreduce(h, op=__import__("mpi4py").MPI.MAX)
-    return h
+        z = np.concatenate(comm.allgather(z))
+    return float(np.percentile(z, 95)) - P.z_floor
+
+
+def drag_over_weight(cpl, P, npart, comm=None):
+    """The vertical drag on all grains over their weight, in the last step. The gas carries this part."""
+    f = float(_np(cpl.last_drag)[:, 2].sum())
+    if comm is not None:
+        f = comm.allreduce(f)
+    return f / (npart * P.rho_p * np.pi / 6.0 * P.dp ** 3 * P.g)
+
+
+def mean_velocity(d, npart, comm=None):
+    """The mean vertical velocity of all grains."""
+    v = float(np.asarray(d.get_velocities())[:, 2].astype(np.float64).sum())
+    return (comm.allreduce(v) if comm is not None else v) / npart
 
 
 def run(P=Params(), comm=None):
+    """Run the bed and return its means after the first `P.skip` steps, a dict: `height` above the
+    distributor, `drag` and `load` over the weight of the grains. The load of floor and walls follows from
+    the momentum of the grains: load = weight - drag + d(momentum)/dt."""
     rank = comm.Get_rank() if comm is not None else 0
     s, d, cpl, npart = build(P, comm)
     if rank == 0:
-        print(f"fluidized bed: {npart} grains, dp={P.dp} (cell/dp={s.spacing[0]/P.dp:.0f}), R={P.R}, "
-              f"U={P.U_in}, Gidaspow drag", flush=True)
-    h0 = bed_height(cpl, comm)
+        print(f"fluidized bed: {npart} grains, dp={P.dp:g} m (cell/dp={s.spacing[0] / P.dp:.0f}), R={P.R:g} m, "
+              f"U={P.U_in:g} m/s = {P.U_in / minimum_fluidization_velocity(P):.2f} U_mf, Gidaspow drag", flush=True)
+    height, drag, load, v0 = [], [], [], 0.0
     for i in range(P.steps):
         cpl.step()
-        if i % 40 == 0 or i == P.steps - 1:
-            h = bed_height(cpl, comm)
-            eps = cpl.last_eps
-            emin = float(_np(eps).min()) if eps is not None else 1.0
-            if rank == 0:
-                print(f"  step {i:4d}: bed height={h:6.3f}  (h/h0={h/max(h0,1e-9):.2f})  "
-                      f"min voidage={emin:.3f}", flush=True)
-    hf = bed_height(cpl, comm)
+        v = mean_velocity(d, npart, comm)
+        height.append(bed_height(d, P, comm))
+        drag.append(drag_over_weight(cpl, P, npart, comm))
+        load.append(1.0 - drag[-1] + (v - v0) / (P.fluid_dt * P.g))
+        v0 = v
+        if rank == 0 and (i % 50 == 0 or i == P.steps - 1):
+            print(f"  t={(i + 1) * P.fluid_dt:.3f} s: bed height={height[-1] * 1e3:6.2f} mm  "
+                  f"drag/weight={drag[-1]:.2f}  floor and walls={load[-1]:.2f}", flush=True)
+    out = {"height": np.mean(height[P.skip:]), "drag": np.mean(drag[P.skip:]), "load": np.mean(load[P.skip:])}
     if rank == 0:
-        print(f"DONE: bed expanded h0={h0:.3f} -> hf={hf:.3f} (ratio {hf/max(h0,1e-9):.2f}); "
-              f"{'FLUIDIZED' if hf > 1.05 * h0 else 'fixed bed (increase U_in)'}", flush=True)
-    return h0, hf
+        print(f"MEAN after {P.skip * P.fluid_dt:.3f} s: bed height {out['height'] * 1e3:.2f} mm, drag/weight {out['drag']:.3f}, "
+              f"floor and walls {out['load']:.3f}, sum {out['drag'] + out['load']:.3f}", flush=True)
+    return out
 
 
 def sweep(comm=None):
-    """Fluidization curve: raise the gas velocity and watch the bed height rise once U > U_mf."""
-    rank = comm.Get_rank() if comm is not None else 0
-    if rank == 0:
-        print("=== fluidization sweep (bed height vs superficial gas velocity) ===", flush=True)
-    for U in (0.0, 0.08, 0.16, 0.30):
+    """Fluidization curve: raise the gas velocity from 0 to 2.5 U_mf. In the packed bed the drag grows with
+    U and the height hardly changes; above U_mf the bed expands and the drag changes little."""
+    ratios = (0.0, 0.5, 1.0, 1.5, 2.0, 2.5)
+    rows = []
+    for ratio in ratios:
         P = Params()
-        P.U_in = U
-        h0, hf = run(P, comm)
-        if rank == 0:
-            print(f"  U={U:.2f}: bed height {hf:.2f}  ({'fluidized' if hf > 1.05 * h0 else 'fixed'})\n",
-                  flush=True)
+        P.U_in = ratio * minimum_fluidization_velocity(P)
+        rows.append((ratio, P.U_in, run(P, comm)))
+    if comm is None or comm.Get_rank() == 0:
+        print("U/U_mf  U [m/s]  bed height [mm]  drag/weight  floor and walls", flush=True)
+        for ratio, U, r in rows:
+            print(f"{ratio:6.2f} {U:8.3f} {r['height'] * 1e3:16.2f} {r['drag']:12.3f} {r['load']:16.3f}", flush=True)
 
 
 if __name__ == "__main__":
