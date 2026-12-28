@@ -294,18 +294,8 @@ class CfdDem:
         # self._weights/self._align, which must still be flow's partition.
         self._first_step_checked = False
 
-        # deposit / void-fraction buffers. Under MPI they are REGISTERED flow fields (so the halo can
-        # fold ghost deposits + fill ghosts); single-rank they are standalone padded scratch.
         xp = self.xp
-        # eps must live in a REGISTERED flow field when the halo needs it (MPI) or the flow reads it
-        # for the porous continuity; otherwise a standalone padded scratch is enough.
-        self._eps_is_field = self.mpi or self.porous
-        if self._eps_is_field:
-            flow.add_field("solidvol")
-            flow.add_field("eps")
-        else:
-            self._solidvol = xp.zeros((self.ex, self.ey, self.ez), dtype=xp.float64, order="F")
-            self._eps = xp.ones((self.ex, self.ey, self.ez), dtype=xp.float64, order="F")
+        self._allocate_fields()
         if self.porous:
             # The porous projection lives on the cut-cell pressure operator (eps-weighted
             # coefficients ride the openness rails). A domain-BC-only box (no set_solid /
@@ -360,6 +350,22 @@ class CfdDem:
         # rebalance() remains available when its dem is distributed.
         if self.mpi and self.move_particles:
             self._corebalance(_GAMMA, "construction")
+
+    def _allocate_fields(self):
+        """The driver's grid fields: registered in flow where flow or its halo exchange reads them, padded
+        scratch of its own otherwise."""
+        # deposit / void-fraction buffers. Under MPI they are REGISTERED flow fields (so the halo can
+        # fold ghost deposits + fill ghosts); single-rank they are standalone padded scratch.
+        flow, xp = self.flow, self.xp
+        # eps must live in a REGISTERED flow field when the halo needs it (MPI) or the flow reads it
+        # for the porous continuity; otherwise a standalone padded scratch is enough.
+        self._eps_is_field = self.mpi or self.porous
+        if self._eps_is_field:
+            flow.add_field("solidvol")
+            flow.add_field("eps")
+        else:
+            self._solidvol = xp.zeros((self.ex, self.ey, self.ez), dtype=xp.float64, order="F")
+            self._eps = xp.ones((self.ex, self.ey, self.ez), dtype=xp.float64, order="F")
 
     def _adopt_flow_block(self):
         """Take this rank's block -- origin, local extents and the smoothing's open faces -- from

@@ -39,6 +39,27 @@ KOKKOS_INLINE_FUNCTION bool stencilInRange(double px, double py, double pz, cons
          axisInRange(pz, m.oz, m.idz, nz);
 }
 
+// The eight cells of a particle's trilinear stencil: the low corner `b`, the strides along y and z,
+// and the weights of the high side.
+struct Stencil {
+  long b, sy, sz;
+  double wx, wy, wz;
+};
+
+template <class PosV>
+KOKKOS_INLINE_FUNCTION Stencil stencilAt(const PosV& pos, int p, const GridMap& m) {
+  using peclet::core::interp::detail::axisStencil;
+  int i0, j0, k0;
+  Stencil s;
+  axisStencil((double)pos(p, 0), m.ox, m.idx, m.ex - 2 * m.g, i0, s.wx);
+  axisStencil((double)pos(p, 1), m.oy, m.idy, m.ey - 2 * m.g, j0, s.wy);
+  axisStencil((double)pos(p, 2), m.oz, m.idz, m.ez - 2 * m.g, k0, s.wz);
+  s.sy = m.ex;
+  s.sz = (long)m.ex * m.ey;
+  s.b = (long)(i0 + m.g) + (long)(j0 + m.g) * s.sy + (long)(k0 + m.g) * s.sz;
+  return s;
+}
+
 // A stencil corner is a FLUID cell iff the (cell-centred) SDF there is >= 0 (SDF < 0 inside the
 // solid, per docs/CONVENTIONS.md). With no geometry set, flow's sdf field is all-zero -> every corner
 // reads as fluid -> the wall-aware paths below reduce EXACTLY to plain trilinear (the periodic no-wall
@@ -73,15 +94,14 @@ KOKKOS_INLINE_FUNCTION double effectiveBeta(double beta, double invM, double dt)
 // trilinear when all 8 corners are fluid. `fallback` is returned in the degenerate all-solid case
 // (particle centre inside the solid — should not happen for a physical bed).
 template <class FieldV, class MaskV>
-KOKKOS_INLINE_FUNCTION double gatherAtMasked(const FieldV& f, const MaskV& sdf, long b, long sx,
-                                             long sy, long sz, double wx, double wy, double wz,
+KOKKOS_INLINE_FUNCTION double gatherAtMasked(const FieldV& f, const MaskV& sdf, const Stencil& s,
                                              double fallback) {
-  const double w[2] = {1.0 - wx, wx}, wj[2] = {1.0 - wy, wy}, wk[2] = {1.0 - wz, wz};
+  const double w[2] = {1.0 - s.wx, s.wx}, wj[2] = {1.0 - s.wy, s.wy}, wk[2] = {1.0 - s.wz, s.wz};
   double acc = 0.0, tot = 0.0;
   for (int dk = 0; dk < 2; ++dk)
     for (int dj = 0; dj < 2; ++dj)
       for (int di = 0; di < 2; ++di) {
-        const long o = b + di * sx + dj * sy + dk * sz;
+        const long o = s.b + di + dj * s.sy + dk * s.sz;
         if (cornerIsFluid(sdf, o)) {
           const double wgt = w[di] * wj[dj] * wk[dk];
           acc += wgt * (double)f(o);
@@ -98,28 +118,27 @@ KOKKOS_INLINE_FUNCTION double gatherAtMasked(const FieldV& f, const MaskV& sdf, 
 // Reduces to plain trilinear when all 8 corners are fluid; degenerate all-solid dumps q at the base
 // corner (conserves q). The eps clamp downstream keeps the concentrated hold-up from driving eps < 0.
 template <class FieldV, class MaskV>
-KOKKOS_INLINE_FUNCTION void scatterAtMasked(const FieldV& f, const MaskV& sdf, long b, long sx,
-                                            long sy, long sz, double wx, double wy, double wz,
+KOKKOS_INLINE_FUNCTION void scatterAtMasked(const FieldV& f, const MaskV& sdf, const Stencil& s,
                                             double q) {
   using T = typename FieldV::value_type;
-  const double w[2] = {1.0 - wx, wx}, wj[2] = {1.0 - wy, wy}, wk[2] = {1.0 - wz, wz};
+  const double w[2] = {1.0 - s.wx, s.wx}, wj[2] = {1.0 - s.wy, s.wy}, wk[2] = {1.0 - s.wz, s.wz};
   double tot = 0.0;
   for (int dk = 0; dk < 2; ++dk)
     for (int dj = 0; dj < 2; ++dj)
       for (int di = 0; di < 2; ++di) {
-        const long o = b + di * sx + dj * sy + dk * sz;
+        const long o = s.b + di + dj * s.sy + dk * s.sz;
         if (cornerIsFluid(sdf, o))
           tot += w[di] * wj[dj] * wk[dk];
       }
   if (tot <= 0.0) {  // particle centre buried in solid: conserve q by dumping it at the base corner
-    Kokkos::atomic_add(&f(b), (T)q);
+    Kokkos::atomic_add(&f(s.b), (T)q);
     return;
   }
   const double inv = 1.0 / tot;
   for (int dk = 0; dk < 2; ++dk)
     for (int dj = 0; dj < 2; ++dj)
       for (int di = 0; di < 2; ++di) {
-        const long o = b + di * sx + dj * sy + dk * sz;
+        const long o = s.b + di + dj * s.sy + dk * s.sz;
         if (cornerIsFluid(sdf, o))
           Kokkos::atomic_add(&f(o), (T)(q * w[di] * wj[dj] * wk[dk] * inv));
       }
@@ -135,17 +154,11 @@ void depositSolidVolume(int np, PosV pos, RadV rad, FieldV solidvol, FieldV sdf,
       "peclet::coupling::deposit_vol", Kokkos::RangePolicy<Exec>(0, np), KOKKOS_LAMBDA(int p) {
         if (!stencilInRange((double)pos(p, 0), (double)pos(p, 1), (double)pos(p, 2), m, nx, ny, nz))
           return;  // escaped the domain: no deposit (axisStencil would clamp it into the boundary)
-        int i0, j0, k0;
-        double wx, wy, wz;
-        peclet::core::interp::detail::axisStencil((double)pos(p, 0), m.ox, m.idx, nx, i0, wx);
-        peclet::core::interp::detail::axisStencil((double)pos(p, 1), m.oy, m.idy, ny, j0, wy);
-        peclet::core::interp::detail::axisStencil((double)pos(p, 2), m.oz, m.idz, nz, k0, wz);
-        const long sx = 1, sy = m.ex, sz = (long)m.ex * m.ey;
-        const long b = (long)(i0 + m.g) + (long)(j0 + m.g) * sy + (long)(k0 + m.g) * sz;
+        const Stencil s = stencilAt(pos, p, m);
         const double r = (double)rad(p);
         // Wall-aware: the solid hold-up goes only to fluid cells (partition of unity), so no particle
         // volume leaks into the solid where the fluid solver would never account for it.
-        scatterAtMasked(solidvol, sdf, b, sx, sy, sz, wx, wy, wz, (4.0 / 3.0) * M_PI * r * r * r);
+        scatterAtMasked(solidvol, sdf, s, (4.0 / 3.0) * M_PI * r * r * r);
       });
 }
 
@@ -256,19 +269,13 @@ void computeDragFeedback(int np, PosV pos, VelV vel, RadV rad, InvMV invMass, Fi
           fdrag(p, 0) = fdrag(p, 1) = fdrag(p, 2) = 0;  // escaped: ballistic, no exchange
           return;
         }
-        int i0, j0, k0;
-        double wx, wy, wz;
-        peclet::core::interp::detail::axisStencil((double)pos(p, 0), m.ox, m.idx, nx, i0, wx);
-        peclet::core::interp::detail::axisStencil((double)pos(p, 1), m.oy, m.idy, ny, j0, wy);
-        peclet::core::interp::detail::axisStencil((double)pos(p, 2), m.oz, m.idz, nz, k0, wz);
-        const long sx = 1, sy = m.ex, sz = (long)m.ex * m.ey;
-        const long b = (long)(i0 + m.g) + (long)(j0 + m.g) * sy + (long)(k0 + m.g) * sz;
+        const Stencil s = stencilAt(pos, p, m);
         // Wall-aware gather: interpolate from fluid corners only (a solid corner's velocity is the
         // no-slip 0 and its eps is meaningless).
-        const double uF = gatherAtMasked(uf, sdf, b, sx, sy, sz, wx, wy, wz, 0.0);
-        const double vF = gatherAtMasked(vf, sdf, b, sx, sy, sz, wx, wy, wz, 0.0);
-        const double wF = gatherAtMasked(wf, sdf, b, sx, sy, sz, wx, wy, wz, 0.0);
-        const double eP = gatherAtMasked(eps, sdf, b, sx, sy, sz, wx, wy, wz, 1.0);
+        const double uF = gatherAtMasked(uf, sdf, s, 0.0);
+        const double vF = gatherAtMasked(vf, sdf, s, 0.0);
+        const double wF = gatherAtMasked(wf, sdf, s, 0.0);
+        const double eP = gatherAtMasked(eps, sdf, s, 1.0);
         const double vrx = uF - (double)vel(p, 0), vry = vF - (double)vel(p, 1),
                      vrz = wF - (double)vel(p, 2);
         double Fx, Fy, Fz;
@@ -310,9 +317,9 @@ void computeDragFeedback(int np, PosV pos, VelV vel, RadV rad, InvMV invMass, Fi
         fdrag(p, 0) = (typename OutV::value_type)Fx;
         fdrag(p, 1) = (typename OutV::value_type)Fy;
         fdrag(p, 2) = (typename OutV::value_type)Fz;
-        scatterAtMasked(fx, sdf, b, sx, sy, sz, wx, wy, wz, -Fx * invVcell);
-        scatterAtMasked(fy, sdf, b, sx, sy, sz, wx, wy, wz, -Fy * invVcell);
-        scatterAtMasked(fz, sdf, b, sx, sy, sz, wx, wy, wz, -Fz * invVcell);
+        scatterAtMasked(fx, sdf, s, -Fx * invVcell);
+        scatterAtMasked(fy, sdf, s, -Fy * invVcell);
+        scatterAtMasked(fz, sdf, s, -Fz * invVcell);
       });
 }
 
@@ -336,18 +343,12 @@ void computeDragImplicit(int np, PosV pos, VelV vel, RadV rad, InvMV invMass, Fi
           fdrag(p, 0) = fdrag(p, 1) = fdrag(p, 2) = 0;  // escaped: ballistic, no exchange
           return;
         }
-        int i0, j0, k0;
-        double wx, wy, wz;
-        peclet::core::interp::detail::axisStencil((double)pos(p, 0), m.ox, m.idx, nx, i0, wx);
-        peclet::core::interp::detail::axisStencil((double)pos(p, 1), m.oy, m.idy, ny, j0, wy);
-        peclet::core::interp::detail::axisStencil((double)pos(p, 2), m.oz, m.idz, nz, k0, wz);
-        const long sx = 1, sy = m.ex, sz = (long)m.ex * m.ey;
-        const long b = (long)(i0 + m.g) + (long)(j0 + m.g) * sy + (long)(k0 + m.g) * sz;
+        const Stencil s = stencilAt(pos, p, m);
         // Wall-aware gather: fluid corners only (partition of unity).
-        const double uF = gatherAtMasked(uf, sdf, b, sx, sy, sz, wx, wy, wz, 0.0);
-        const double vF = gatherAtMasked(vf, sdf, b, sx, sy, sz, wx, wy, wz, 0.0);
-        const double wF = gatherAtMasked(wf, sdf, b, sx, sy, sz, wx, wy, wz, 0.0);
-        const double eP = gatherAtMasked(eps, sdf, b, sx, sy, sz, wx, wy, wz, 1.0);
+        const double uF = gatherAtMasked(uf, sdf, s, 0.0);
+        const double vF = gatherAtMasked(vf, sdf, s, 0.0);
+        const double wF = gatherAtMasked(wf, sdf, s, 0.0);
+        const double eP = gatherAtMasked(eps, sdf, s, 1.0);
         const double upx = (double)vel(p, 0), upy = (double)vel(p, 1), upz = (double)vel(p, 2);
         const double vrx = uF - upx, vry = vF - upy, vrz = wF - upz;
         double Fx, Fy, Fz;
@@ -386,10 +387,10 @@ void computeDragImplicit(int np, PosV pos, VelV vel, RadV rad, InvMV invMass, Fi
         fdrag(p, 0) = (typename OutV::value_type)Fx;
         fdrag(p, 1) = (typename OutV::value_type)Fy;
         fdrag(p, 2) = (typename OutV::value_type)Fz;
-        scatterAtMasked(dragBeta, sdf, b, sx, sy, sz, wx, wy, wz, bon * invVcell);
-        scatterAtMasked(fx, sdf, b, sx, sy, sz, wx, wy, wz, (bon * upx + cgx) * invVcell);
-        scatterAtMasked(fy, sdf, b, sx, sy, sz, wx, wy, wz, (bon * upy + cgy) * invVcell);
-        scatterAtMasked(fz, sdf, b, sx, sy, sz, wx, wy, wz, (bon * upz + cgz) * invVcell);
+        scatterAtMasked(dragBeta, sdf, s, bon * invVcell);
+        scatterAtMasked(fx, sdf, s, (bon * upx + cgx) * invVcell);
+        scatterAtMasked(fy, sdf, s, (bon * upy + cgy) * invVcell);
+        scatterAtMasked(fz, sdf, s, (bon * upz + cgz) * invVcell);
       });
 }
 
