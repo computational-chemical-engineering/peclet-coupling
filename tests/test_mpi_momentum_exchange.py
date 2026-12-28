@@ -115,6 +115,26 @@ def test_the_drag_on_a_fixed_bed_is_the_pressure_drop(bed, axis):
     assert abs(ratio - 1.0) <= 2e-4, ratio
 
 
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+@pytest.mark.parametrize("porous", (True, False))
+def test_a_neighbor_without_grains_adds_nothing(porous):
+    """The coefficient on the grid is that of the grains in every step, also where the bed ends at the block of
+    a rank without grains (two ranks: cells 16 to 23). That rank used to keep the values of flow's exchange in
+    its ghosts, and to add them to the bed again, more in every step."""
+    cells, still = (4, 4, 24), (0.0, 0.0, 0.0)
+    s = gas(cells, 0.5, [("-z", "inflow", (0.0, 0.0, 0.1)), ("+z", "outflow", still)])
+    pos = np.stack([a.ravel() for a in np.meshgrid(range(4), range(4), range(10, 16), indexing="ij")], axis=1) + 0.5
+    d, mine = grains(s, cells, pos, (True, True, False), 0.4)
+    c = CfdDem(s, d, fluid_dt=0.5, mu=MU, rho=RHO, radius=0.4, drag="stokes", periodic=(True, True, False),
+               move_particles=False, porous=porous)
+    inner = tuple(slice(c.g, c.g + n) for n in s.cells)
+    of_the_grains = len(pos) * 6.0 * np.pi * MU * 0.4 / (1.0 if not porous else 1.0 - 4.0 / 3.0 * np.pi * 0.4 ** 3)
+    c.step()   # from rest: no slip, no coefficient
+    for _ in range(4):
+        c.step()
+        assert total(host(c._fv("drag_beta"))[inner]) == pytest.approx(of_the_grains, rel=1e-6)
+
+
 # ---- the balance of one evaluation, grain by grain and in the sum ---------------------------------
 
 CASES = {"periodic": {}, "incompressible": {"porous": False}, "explicit": {"implicit_drag": False},
