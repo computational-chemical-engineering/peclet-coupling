@@ -27,6 +27,10 @@ from . import _checks
 _GAMMA = 1.0
 
 
+_FACE_VELOCITY = ("u", "v", "w")                  # flow's fields
+_CELL_VELOCITY = ("u_cell", "v_cell", "w_cell")   # the driver's, registered in flow under MPI
+
+
 def _sl(axis, idx):
     s = [slice(None), slice(None), slice(None)]
     s[axis] = idx
@@ -366,6 +370,14 @@ class CfdDem:
         else:
             self._solidvol = xp.zeros((self.ex, self.ey, self.ez), dtype=xp.float64, order="F")
             self._eps = xp.ones((self.ex, self.ey, self.ez), dtype=xp.float64, order="F")
+        # The gas velocity at the cell centers, which the drag gathers (_update_cell_velocity).
+        self._staggered = _checks.velocity_on_faces("CfdDem", flow)
+        if self.mpi:
+            for name in _CELL_VELOCITY:
+                flow.add_field(name)
+        else:
+            self._ucell = [xp.zeros((self.ex, self.ey, self.ez), dtype=xp.float64, order="F")
+                           for _ in range(3)]
 
     def _adopt_flow_block(self):
         """Take this rank's block -- origin, local extents and the smoothing's open faces -- from
@@ -536,6 +548,37 @@ class CfdDem:
             if lo[a] + dims[a] == gdims[a]:
                 f[_sl(a, dims[a] + g)] = f[_sl(a, dims[a] + g - 1)]
 
+    def _update_cell_velocity(self):
+        """The gas velocity at the cell centers, from flow's fields of now: `[u, v, w]` with one ghost
+        layer. On the staggered grid it is the mean of the two faces of the cell: flow takes the drag on
+        a face with the mean coefficient of its two cells, so this velocity, gathered with the weights
+        that deposit the coefficient, gives the grains what the gas loses.
+
+        The ghosts are filled like those of eps, because the deposit in them is folded the same way: the
+        wrapped or the neighbor's cell, the cell at the boundary itself on a non-periodic side. The upper
+        face of the last cell is a ghost of flow. On a periodic or rank side the exchange fills it. On a
+        non-periodic side the exchange would wrap it to the opposite side, so the value that flow left
+        there (wall, inflow or outflow) is taken before."""
+        g, dims, gdims = self.g, (self.nx, self.ny, self.nz), (self.gnx, self.gny, self.gnz)
+        faces = [self._fv(name) for name in _FACE_VELOCITY]
+        outer = {a: faces[a][_sl(a, dims[a] + g)].copy() for a in range(3)
+                 if self._staggered and not self.periodic[a] and self._blo[a] + dims[a] == gdims[a]}
+        for name in _FACE_VELOCITY:
+            self._diag.exchange_field(name)
+        cells = [self._fv(name) for name in _CELL_VELOCITY] if self.mpi else self._ucell
+        self._c.cell_velocity(*faces, *cells, self.ex, self.ey, self.ez, g, self._staggered)
+        for a, face in outer.items():
+            last = _sl(a, dims[a] + g - 1)
+            cells[a][last] = 0.5 * (faces[a][last] + face)
+        for a, cell in enumerate(cells):
+            if not self.mpi:
+                self._fill(cell)
+                continue
+            if self._staggered and not self.periodic[a]:  # the neighbors' cells at the outer face
+                self._diag.exchange_field(_CELL_VELOCITY[a])
+            self._fill_domain(cell)
+        return cells
+
     def update_void_fraction(self, pos):
         """Deposit particle volumes onto the fluid grid and derive the void fraction `eps`.
 
@@ -615,8 +658,8 @@ class CfdDem:
         """Evaluate the drag law at each particle and scatter its momentum reaction onto the fluid.
 
         Must be called after `update_void_fraction(pos)` for the same `pos` -- it reads the void
-        fraction that call deposits (`self._eps`). Exchanges the velocity fields' ghosts, gathers
-        the fluid velocity and void fraction at each particle (wall-masked by the SDF), evaluates
+        fraction that call deposits (`self._eps`). Takes the fluid velocity to the cell centers,
+        gathers it and the void fraction at each particle (wall-masked by the SDF), evaluates
         the selected drag law (`drag`, with the stiff-safe exponential-integrator cap when
         `move_particles` is `True`), and:
 
@@ -626,7 +669,7 @@ class CfdDem:
             into the fluid's `force_x`/`force_y`/`force_z` fields;
           - always folds the `force_x`/`force_y`/`force_z` momentum-feedback fields (`-F / Vcell`)
             onto the owning fluid cells, across periodic images or MPI ranks;
-          - interpolates the fluid velocity at each particle and sets `last_slip` to it minus `vel`.
+          - sets `last_slip` to the fluid velocity that the drag law saw, minus `vel`.
 
         Parameters
         ----------
@@ -649,9 +692,7 @@ class CfdDem:
 
     def _compute_forces(self, pos, vel):
         # The body of compute_forces, which step() calls directly (see _update_void_fraction).
-        for name in ("u", "v", "w"):
-            self._diag.exchange_field(name)
-        uf, vf, wf = (self._fv(n) for n in ("u", "v", "w"))
+        gas = self._update_cell_velocity()
         fx, fy, fz = (self._fv(n) for n in ("force_x", "force_y", "force_z"))
         sd = self._fv("sdf")  # wall mask: gather from / scatter to fluid corners only (partition of unity)
         gm = self._gm()
@@ -676,13 +717,13 @@ class CfdDem:
         # closures beta_B = beta_A/eps inside the kernel (model_b flag); the incompressible mode
         # keeps the literature Model-A forms unchanged.
         if has_p and self.implicit_drag:
-            self._c.compute_drag_implicit(pos, vel, self._rad, im, uf, vf, wf, self._eps, sd,
-                                          self._fdrag, db, fx, fy, fz, *gm, self._mu_i, self._rho_i,
+            self._c.compute_drag_implicit(pos, vel, self._rad, im, *gas, self._eps, sd,
+                                          self._fdrag, self._ufluid, db, fx, fy, fz, *gm, self._mu_i, self._rho_i,
                                           self._inv_vcell_i, self.drag_kind, self.porous,
                                           dt_exch, *grav_i)
         elif has_p:
-            self._c.compute_drag_feedback(pos, vel, self._rad, im, uf, vf, wf, self._eps, sd,
-                                          self._fdrag, fx, fy, fz, *gm, self._mu_i, self._rho_i,
+            self._c.compute_drag_feedback(pos, vel, self._rad, im, *gas, self._eps, sd,
+                                          self._fdrag, self._ufluid, fx, fy, fz, *gm, self._mu_i, self._rho_i,
                                           self._inv_vcell_i, self.drag_kind, self.porous,
                                           dt_exch, *grav_i)
         if self.implicit_drag:
@@ -691,8 +732,6 @@ class CfdDem:
                 self._diag.exchange_field_add("drag_beta")
             else:
                 self._fold(db)
-        if has_p:
-            self._c.interpolate_velocity(pos, uf, vf, wf, self._ufluid, *gm)
         # Back to the caller's units: the per-particle drag is an internal TOTAL force and
         # _ufluid an index velocity. (Both scalings are exactly 1.0 on the cell-unit path.)
         if not self._u_id:

@@ -156,31 +156,29 @@ NB_MODULE(_coupling, m) {
       "default floor 0.05 is the one CfdDem uses: a division guard, not a packing limit.");
 
   m.def(
-      "interpolate_velocity",
-      [](nb::ndarray<> pos, nb::ndarray<> uf, nb::ndarray<> vf, nb::ndarray<> wf, nb::ndarray<> out,
-         double ox, double oy, double oz, double h, int ex, int ey, int ez, int g) {
-        const HandOff fence("interpolate_velocity");
-        const GridMap mp = gmap(ox, oy, oz, h, ex, ey, ez, g);
-        auto o = vec3(out, "interpolate_velocity(out)");
-        const int np = (int)pos.shape(0);
-        peclet::core::interp::trilinearGather(np, vec3(pos, "pos"), flatField(uf, "uf"),
-                                              Kokkos::subview(o, Kokkos::ALL, 0), mp);
-        peclet::core::interp::trilinearGather(np, vec3(pos, "pos"), flatField(vf, "vf"),
-                                              Kokkos::subview(o, Kokkos::ALL, 1), mp);
-        peclet::core::interp::trilinearGather(np, vec3(pos, "pos"), flatField(wf, "wf"),
-                                              Kokkos::subview(o, Kokkos::ALL, 2), mp);
+      "cell_velocity",
+      [](nb::ndarray<> uf, nb::ndarray<> vf, nb::ndarray<> wf, nb::ndarray<> uc, nb::ndarray<> vc,
+         nb::ndarray<> wc, int ex, int ey, int ez, int g, bool staggered) {
+        const HandOff fence("cell_velocity");
+        peclet::coupling::cellVelocity(flatField(uf, "uf"), flatField(vf, "vf"),
+                                       flatField(wf, "wf"), flatField(uc, "uc"),
+                                       flatField(vc, "vc"), flatField(wc, "wc"),
+                                       gmap(0.0, 0.0, 0.0, 1.0, ex, ey, ez, g), staggered);
       },
-      nb::arg("pos"), nb::arg("uf"), nb::arg("vf"), nb::arg("wf"), nb::arg("out"), nb::arg("ox"),
-      nb::arg("oy"), nb::arg("oz"), nb::arg("h"), nb::arg("ex"), nb::arg("ey"), nb::arg("ez"),
-      nb::arg("g"), "Gather the fluid velocity (uf,vf,wf) at each particle into `out` (N,3).");
+      nb::arg("uf"), nb::arg("vf"), nb::arg("wf"), nb::arg("uc"), nb::arg("vc"), nb::arg("wc"),
+      nb::arg("ex"), nb::arg("ey"), nb::arg("ez"), nb::arg("g"), nb::arg("staggered"),
+      "Gas velocity at the cell centers (uc,vc,wc) from the components as flow stores them: the "
+      "mean of "
+      "the two faces of the cell on the staggered grid, the value itself otherwise.");
 
   m.def(
       "compute_drag_feedback",
       [](nb::ndarray<> pos, nb::ndarray<> vel, nb::ndarray<> rad, nb::ndarray<> inv_mass,
-         nb::ndarray<> uf, nb::ndarray<> vf, nb::ndarray<> wf, nb::ndarray<> eps, nb::ndarray<> sdf,
-         nb::ndarray<> fdrag, nb::ndarray<> fx, nb::ndarray<> fy, nb::ndarray<> fz, double ox,
-         double oy, double oz, double h, int ex, int ey, int ez, int g, double mu, double rho,
-         double inv_vcell, int drag_kind, bool model_b, double dt_exch, double gx, double gy, double gz) {
+         nb::ndarray<> uc, nb::ndarray<> vc, nb::ndarray<> wc, nb::ndarray<> eps, nb::ndarray<> sdf,
+         nb::ndarray<> fdrag, nb::ndarray<> ufluid, nb::ndarray<> fx, nb::ndarray<> fy,
+         nb::ndarray<> fz, double ox, double oy, double oz, double h, int ex, int ey, int ez, int g,
+         double mu, double rho, double inv_vcell, int drag_kind, bool model_b, double dt_exch,
+         double gx, double gy, double gz) {
         const HandOff fence("compute_drag_feedback");
         const GridMap mp = gmap(ox, oy, oz, h, ex, ey, ez, g);
         auto Fx = flatField(fx, "fx"), Fy = flatField(fy, "fy"), Fz = flatField(fz, "fz");
@@ -189,18 +187,23 @@ NB_MODULE(_coupling, m) {
         Kokkos::deep_copy(Fz, 0.0);
         peclet::coupling::computeDragFeedback(
             (int)pos.shape(0), vec3(pos, "pos"), vec3(vel, "vel"), vecf(rad, "rad"),
-            vecf(inv_mass, "inv_mass"), flatField(uf, "uf"), flatField(vf, "vf"),
-            flatField(wf, "wf"), flatField(eps, "eps"), flatField(sdf, "sdf"), vec3(fdrag, "fdrag"),
-            Fx, Fy, Fz, mp, mu, rho, inv_vcell, drag_kind, model_b, dt_exch, gx, gy, gz);
+            vecf(inv_mass, "inv_mass"), flatField(uc, "uc"), flatField(vc, "vc"),
+            flatField(wc, "wc"), flatField(eps, "eps"), flatField(sdf, "sdf"), vec3(fdrag, "fdrag"),
+            vec3(ufluid, "ufluid"), Fx, Fy, Fz, mp, mu, rho, inv_vcell, drag_kind, model_b, dt_exch,
+            gx, gy, gz);
       },
-      nb::arg("pos"), nb::arg("vel"), nb::arg("rad"), nb::arg("inv_mass"), nb::arg("uf"),
-      nb::arg("vf"), nb::arg("wf"),
-      nb::arg("eps"), nb::arg("sdf"), nb::arg("fdrag"), nb::arg("fx"), nb::arg("fy"), nb::arg("fz"),
-      nb::arg("ox"), nb::arg("oy"), nb::arg("oz"), nb::arg("h"), nb::arg("ex"), nb::arg("ey"),
-      nb::arg("ez"), nb::arg("g"), nb::arg("mu"), nb::arg("rho"), nb::arg("inv_vcell"),
-      nb::arg("drag_kind"), nb::arg("model_b") = false, nb::arg("dt_exch") = 0.0, nb::arg("gx") = 0.0, nb::arg("gy") = 0.0, nb::arg("gz") = 0.0,
-      "Gather (uf,vf,wf,eps) at each particle, evaluate the drag law (0 Stokes, 1 Schiller-Naumann, "
-      "2 Ergun, 3 Di Felice, 4 Wen-Yu, 5 Gidaspow, 6 Beetstra, 7 Tang), write the drag force to `fdrag` "
+      nb::arg("pos"), nb::arg("vel"), nb::arg("rad"), nb::arg("inv_mass"), nb::arg("uc"),
+      nb::arg("vc"), nb::arg("wc"), nb::arg("eps"), nb::arg("sdf"), nb::arg("fdrag"),
+      nb::arg("ufluid"), nb::arg("fx"), nb::arg("fy"), nb::arg("fz"), nb::arg("ox"), nb::arg("oy"),
+      nb::arg("oz"), nb::arg("h"), nb::arg("ex"), nb::arg("ey"), nb::arg("ez"), nb::arg("g"),
+      nb::arg("mu"), nb::arg("rho"), nb::arg("inv_vcell"), nb::arg("drag_kind"),
+      nb::arg("model_b") = false, nb::arg("dt_exch") = 0.0, nb::arg("gx") = 0.0,
+      nb::arg("gy") = 0.0, nb::arg("gz") = 0.0,
+      "Gather the cell-centered gas velocity (uc,vc,wc) and eps at each particle, write that "
+      "velocity to "
+      "`ufluid` (N,3), evaluate the drag law (0 Stokes, 1 Schiller-Naumann, "
+      "2 Ergun, 3 Di Felice, 4 Wen-Yu, 5 Gidaspow, 6 Beetstra, 7 Tang), write the drag force to "
+      "`fdrag` "
       "(N,3) and the reaction force density "
       "-F/Vcell onto (fx,fy,fz) (zeroed here). Momentum-conserving. EXPLICIT feedback — use "
       "compute_drag_implicit for stiff (dense-bed) drag.");
@@ -208,10 +211,11 @@ NB_MODULE(_coupling, m) {
   m.def(
       "compute_drag_implicit",
       [](nb::ndarray<> pos, nb::ndarray<> vel, nb::ndarray<> rad, nb::ndarray<> inv_mass,
-         nb::ndarray<> uf, nb::ndarray<> vf, nb::ndarray<> wf, nb::ndarray<> eps, nb::ndarray<> sdf,
-         nb::ndarray<> fdrag, nb::ndarray<> dragbeta, nb::ndarray<> fx, nb::ndarray<> fy,
-         nb::ndarray<> fz, double ox, double oy, double oz, double h, int ex, int ey, int ez, int g,
-         double mu, double rho, double inv_vcell, int drag_kind, bool model_b, double dt_exch, double gx, double gy, double gz) {
+         nb::ndarray<> uc, nb::ndarray<> vc, nb::ndarray<> wc, nb::ndarray<> eps, nb::ndarray<> sdf,
+         nb::ndarray<> fdrag, nb::ndarray<> ufluid, nb::ndarray<> dragbeta, nb::ndarray<> fx,
+         nb::ndarray<> fy, nb::ndarray<> fz, double ox, double oy, double oz, double h, int ex,
+         int ey, int ez, int g, double mu, double rho, double inv_vcell, int drag_kind,
+         bool model_b, double dt_exch, double gx, double gy, double gz) {
         const HandOff fence("compute_drag_implicit");
         const GridMap mp = gmap(ox, oy, oz, h, ex, ey, ez, g);
         auto Db = flatField(dragbeta, "drag_beta"), Fx = flatField(fx, "fx"),
@@ -222,19 +226,20 @@ NB_MODULE(_coupling, m) {
         Kokkos::deep_copy(Fz, 0.0);
         peclet::coupling::computeDragImplicit(
             (int)pos.shape(0), vec3(pos, "pos"), vec3(vel, "vel"), vecf(rad, "rad"),
-            vecf(inv_mass, "inv_mass"), flatField(uf, "uf"), flatField(vf, "vf"),
-            flatField(wf, "wf"), flatField(eps, "eps"),
-            flatField(sdf, "sdf"), vec3(fdrag, "fdrag"), Db, Fx, Fy, Fz, mp, mu, rho, inv_vcell,
-            drag_kind, model_b, dt_exch, gx, gy, gz);
+            vecf(inv_mass, "inv_mass"), flatField(uc, "uc"), flatField(vc, "vc"),
+            flatField(wc, "wc"), flatField(eps, "eps"), flatField(sdf, "sdf"), vec3(fdrag, "fdrag"),
+            vec3(ufluid, "ufluid"), Db, Fx, Fy, Fz, mp, mu, rho, inv_vcell, drag_kind, model_b,
+            dt_exch, gx, gy, gz);
       },
-      nb::arg("pos"), nb::arg("vel"), nb::arg("rad"), nb::arg("inv_mass"), nb::arg("uf"),
-      nb::arg("vf"), nb::arg("wf"),
-      nb::arg("eps"), nb::arg("sdf"), nb::arg("fdrag"), nb::arg("drag_beta"), nb::arg("fx"),
-      nb::arg("fy"), nb::arg("fz"), nb::arg("ox"), nb::arg("oy"), nb::arg("oz"), nb::arg("h"),
-      nb::arg("ex"), nb::arg("ey"), nb::arg("ez"), nb::arg("g"), nb::arg("mu"), nb::arg("rho"),
-      nb::arg("inv_vcell"), nb::arg("drag_kind"), nb::arg("model_b") = false,
-      nb::arg("dt_exch") = 0.0, nb::arg("gx") = 0.0, nb::arg("gy") = 0.0, nb::arg("gz") = 0.0,
-      "Implicit (semi-implicit) drag: writes `fdrag` (particle force) and deposits the linear-drag "
+      nb::arg("pos"), nb::arg("vel"), nb::arg("rad"), nb::arg("inv_mass"), nb::arg("uc"),
+      nb::arg("vc"), nb::arg("wc"), nb::arg("eps"), nb::arg("sdf"), nb::arg("fdrag"),
+      nb::arg("ufluid"), nb::arg("drag_beta"), nb::arg("fx"), nb::arg("fy"), nb::arg("fz"),
+      nb::arg("ox"), nb::arg("oy"), nb::arg("oz"), nb::arg("h"), nb::arg("ex"), nb::arg("ey"),
+      nb::arg("ez"), nb::arg("g"), nb::arg("mu"), nb::arg("rho"), nb::arg("inv_vcell"),
+      nb::arg("drag_kind"), nb::arg("model_b") = false, nb::arg("dt_exch") = 0.0,
+      nb::arg("gx") = 0.0, nb::arg("gy") = 0.0, nb::arg("gz") = 0.0,
+      "Implicit (semi-implicit) drag: writes `fdrag` (particle force) and `ufluid` (gas velocity "
+      "at the particle) and deposits the linear-drag "
       "coefficient density onto `drag_beta` and the target beta*u_p onto (fx,fy,fz) (all zeroed "
       "here) for flow.enable_drag() to treat -beta*(u-u_p) implicitly. Stable for stiff beds.");
 }

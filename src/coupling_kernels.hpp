@@ -4,10 +4,12 @@
 /// Built on core's trilinear particle<->grid primitive (interp/particle_grid.hpp) and the drag laws
 /// (drag.hpp). Two device operations per fluid step:
 ///   1. depositSolidVolume + voidFraction: scatter each particle's volume to the grid -> eps.
-///   2. computeDragFeedback (fused): gather the fluid velocity + eps at each particle, evaluate the
-///      drag law, write the drag FORCE to the particle array (-> dem extForce), and scatter the
-///      equal-opposite reaction as a force DENSITY (-F/Vcell) onto the fluid momentum-source fields
-///      (-> flow cellForce). Momentum is conserved: sum_particles F == -sum_cells feedback*Vcell.
+///   2. cellVelocity, then computeDragFeedback (fused): gather the fluid velocity of the cells +
+///   eps
+///      at each particle, evaluate the drag law, write the drag FORCE to the particle array (-> dem
+///      extForce), and scatter the equal-opposite reaction as a force DENSITY (-F/Vcell) onto the
+///      fluid momentum-source fields (-> flow cellForce). Momentum is conserved: sum_particles F ==
+///      -sum_cells feedback*Vcell.
 /// Atomics make the deposits order-dependent (tolerance-, not bit-exact).
 #ifndef PECLET_COUPLING_COUPLING_KERNELS_HPP
 #define PECLET_COUPLING_COUPLING_KERNELS_HPP
@@ -109,6 +111,19 @@ KOKKOS_INLINE_FUNCTION double gatherAtMasked(const FieldV& f, const MaskV& sdf, 
         }
       }
   return (tot > 0.0) ? acc / tot : fallback;
+}
+
+// The gas velocity at a particle, from the fields of cellVelocity; also written to ufluid(p, :).
+template <class FieldV, class OutV>
+KOKKOS_INLINE_FUNCTION void gatherVelocity(const FieldV& uc, const FieldV& vc, const FieldV& wc,
+                                           const FieldV& sdf, const Stencil& s, int p,
+                                           const OutV& ufluid, double& u, double& v, double& w) {
+  u = gatherAtMasked(uc, sdf, s, 0.0);
+  v = gatherAtMasked(vc, sdf, s, 0.0);
+  w = gatherAtMasked(wc, sdf, s, 0.0);
+  ufluid(p, 0) = (typename OutV::value_type)u;
+  ufluid(p, 1) = (typename OutV::value_type)v;
+  ufluid(p, 2) = (typename OutV::value_type)w;
 }
 
 // Wall-aware scatter of a conserved quantity q (solid volume, or a momentum-source density) onto the
@@ -253,28 +268,56 @@ void voidFraction(FieldV solidvol, FieldV eps, double invVcell, double epsMin) {
       });
 }
 
-// Fused drag + feedback. Gathers (uf,vf,wf,eps) at each particle, evaluates the drag law, writes the
-// drag force to fdrag(p,:) (dem external force), and scatters the reaction -F*invVcell onto the
-// (pre-zeroed) grid force-density fields fx,fy,fz. rho/mu physical; dragKind per drag.hpp.
+// The gas velocity at the cell centers, the field the drag gathers. flow keeps component a on the
+// low face of a cell along a (staggered grid) and takes the drag there with the mean coefficient of
+// the two cells, so the gas loses sum_f mean(beta)_f u_f = sum_c beta_c mean(u)_c. Gathered with
+// the weights that deposit beta, the mean over the two faces of a cell is therefore the one
+// velocity with which the grains get what the gas loses. A cell-centered solver (staggered = false)
+// stores that velocity itself. Covers the block and one ghost layer; reads two (the ghosts of the
+// faces must be filled).
+template <class FieldV>
+void cellVelocity(FieldV uf, FieldV vf, FieldV wf, FieldV uc, FieldV vc, FieldV wc, GridMap m,
+                  bool staggered) {
+  using Exec = Kokkos::DefaultExecutionSpace;
+  using T = typename FieldV::value_type;
+  const int lo = m.g - 1, hx = m.ex - m.g + 1, hy = m.ey - m.g + 1, hz = m.ez - m.g + 1;
+  const long sy = m.ex, sz = (long)m.ex * m.ey;
+  const long up = staggered ? 1 : 0;
+  Kokkos::parallel_for(
+      "peclet::coupling::cell_velocity",
+      Kokkos::MDRangePolicy<Exec, Kokkos::Rank<3, Kokkos::Iterate::Left, Kokkos::Iterate::Left>>(
+          {lo, lo, lo}, {hx, hy, hz}),
+      KOKKOS_LAMBDA(int i, int j, int k) {
+        const long c = i + j * sy + k * sz;
+        uc(c) = (T)(0.5 * ((double)uf(c) + (double)uf(c + up)));
+        vc(c) = (T)(0.5 * ((double)vf(c) + (double)vf(c + up * sy)));
+        wc(c) = (T)(0.5 * ((double)wf(c) + (double)wf(c + up * sz)));
+      });
+}
+
+// Fused drag + feedback. Gathers (uc,vc,wc,eps) at each particle, writes that velocity to
+// ufluid(p,:), evaluates the drag law, writes the drag force to fdrag(p,:) (dem external force),
+// and scatters the reaction -F*invVcell onto the (pre-zeroed) grid force-density fields fx,fy,fz.
+// rho/mu physical; dragKind per drag.hpp.
 template <class PosV, class VelV, class RadV, class InvMV, class FieldV, class OutV>
-void computeDragFeedback(int np, PosV pos, VelV vel, RadV rad, InvMV invMass, FieldV uf, FieldV vf,
-                         FieldV wf, FieldV eps, FieldV sdf, OutV fdrag, FieldV fx, FieldV fy,
-                         FieldV fz, GridMap m, double mu, double rhof, double invVcell, int dragKind,
-                         bool modelB, double dtExch, double gx, double gy, double gz) {
+void computeDragFeedback(int np, PosV pos, VelV vel, RadV rad, InvMV invMass, FieldV uc, FieldV vc,
+                         FieldV wc, FieldV eps, FieldV sdf, OutV fdrag, OutV ufluid, FieldV fx,
+                         FieldV fy, FieldV fz, GridMap m, double mu, double rhof, double invVcell,
+                         int dragKind, bool modelB, double dtExch, double gx, double gy,
+                         double gz) {
   using Exec = Kokkos::DefaultExecutionSpace;
   const int nx = m.ex - 2 * m.g, ny = m.ey - 2 * m.g, nz = m.ez - 2 * m.g;
   Kokkos::parallel_for(
       "peclet::coupling::drag_feedback", Kokkos::RangePolicy<Exec>(0, np), KOKKOS_LAMBDA(int p) {
+        const Stencil s = stencilAt(pos, p, m);
+        double uF, vF, wF;
+        gatherVelocity(uc, vc, wc, sdf, s, p, ufluid, uF, vF, wF);
         if (!stencilInRange((double)pos(p, 0), (double)pos(p, 1), (double)pos(p, 2), m, nx, ny, nz)) {
           fdrag(p, 0) = fdrag(p, 1) = fdrag(p, 2) = 0;  // escaped: ballistic, no exchange
           return;
         }
-        const Stencil s = stencilAt(pos, p, m);
         // Wall-aware gather: interpolate from fluid corners only (a solid corner's velocity is the
         // no-slip 0 and its eps is meaningless).
-        const double uF = gatherAtMasked(uf, sdf, s, 0.0);
-        const double vF = gatherAtMasked(vf, sdf, s, 0.0);
-        const double wF = gatherAtMasked(wf, sdf, s, 0.0);
         const double eP = gatherAtMasked(eps, sdf, s, 1.0);
         const double vrx = uF - (double)vel(p, 0), vry = vF - (double)vel(p, 1),
                      vrz = wF - (double)vel(p, 2);
@@ -330,24 +373,23 @@ void computeDragFeedback(int np, PosV pos, VelV vel, RadV rad, InvMV invMass, Fi
 // force (evaluated at the current slip) still goes to `fdrag` (explicit on the particle side).
 // beta_over_n = |F_p| / |vrel|, recovered from the drag law by a unit-slip evaluation.
 template <class PosV, class VelV, class RadV, class InvMV, class FieldV, class OutV>
-void computeDragImplicit(int np, PosV pos, VelV vel, RadV rad, InvMV invMass, FieldV uf, FieldV vf,
-                         FieldV wf, FieldV eps, FieldV sdf, OutV fdrag, FieldV dragBeta, FieldV fx,
-                         FieldV fy, FieldV fz, GridMap m, double mu, double rhof, double invVcell,
-                         int dragKind, bool modelB, double dtExch, double gx, double gy,
-                         double gz) {
+void computeDragImplicit(int np, PosV pos, VelV vel, RadV rad, InvMV invMass, FieldV uc, FieldV vc,
+                         FieldV wc, FieldV eps, FieldV sdf, OutV fdrag, OutV ufluid,
+                         FieldV dragBeta, FieldV fx, FieldV fy, FieldV fz, GridMap m, double mu,
+                         double rhof, double invVcell, int dragKind, bool modelB, double dtExch,
+                         double gx, double gy, double gz) {
   using Exec = Kokkos::DefaultExecutionSpace;
   const int nx = m.ex - 2 * m.g, ny = m.ey - 2 * m.g, nz = m.ez - 2 * m.g;
   Kokkos::parallel_for(
       "peclet::coupling::drag_implicit", Kokkos::RangePolicy<Exec>(0, np), KOKKOS_LAMBDA(int p) {
+        const Stencil s = stencilAt(pos, p, m);
+        double uF, vF, wF;
+        gatherVelocity(uc, vc, wc, sdf, s, p, ufluid, uF, vF, wF);
         if (!stencilInRange((double)pos(p, 0), (double)pos(p, 1), (double)pos(p, 2), m, nx, ny, nz)) {
           fdrag(p, 0) = fdrag(p, 1) = fdrag(p, 2) = 0;  // escaped: ballistic, no exchange
           return;
         }
-        const Stencil s = stencilAt(pos, p, m);
         // Wall-aware gather: fluid corners only (partition of unity).
-        const double uF = gatherAtMasked(uf, sdf, s, 0.0);
-        const double vF = gatherAtMasked(vf, sdf, s, 0.0);
-        const double wF = gatherAtMasked(wf, sdf, s, 0.0);
         const double eP = gatherAtMasked(eps, sdf, s, 1.0);
         const double upx = (double)vel(p, 0), upy = (double)vel(p, 1), upz = (double)vel(p, 2);
         const double vrx = uF - upx, vry = vF - upy, vrz = wF - upz;

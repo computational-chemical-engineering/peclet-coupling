@@ -104,6 +104,18 @@ def solver(who, flow):
         raise TypeError(f"{who}: flow must be a peclet.flow.Solver, got {type(flow).__name__}")
 
 
+def velocity_on_faces(who, flow):
+    """Whether this solver keeps each velocity component on its own cell face (Solver) or all three in the
+    cell center (SolverColocated). The solver's class says it; any other object raises TypeError."""
+    import peclet.flow
+    if isinstance(flow, peclet.flow.SolverColocated):
+        return False
+    if isinstance(flow, peclet.flow.Solver):
+        return True
+    raise TypeError(f"{who}: flow must be a peclet.flow.Solver or SolverColocated, which say where their "
+                    f"velocities are, got {type(flow).__name__}")
+
+
 def simulation(who, dem):
     """A peclet.dem.Simulation (duck-typed on what the drivers call first)."""
     if not all(hasattr(dem, a) for a in ("num_particles", "set_dt", "get_positions")):
