@@ -272,15 +272,9 @@ class CfdDem:
         # the deposit origin is shifted by the block origin (so particles in GLOBAL coordinates land
         # in the local block) and cross-rank + periodic ghost deposits are folded with the reverse
         # (add-reduce) halo instead of the NumPy periodic fold. Detected from the flow MPI module +
-        # world size; single-rank keeps the validated NumPy fold/fill path byte-for-byte.
-        self.mpi = False
-        try:
-            import peclet.flow as _fm
-            if getattr(_fm, "has_mpi", False):
-                from mpi4py import MPI
-                self.mpi = MPI.COMM_WORLD.Get_size() > 1
-        except Exception:
-            self.mpi = False
+        # world size (an unusable mpi4py on more than one rank raises); single-rank keeps the
+        # validated NumPy fold/fill path byte-for-byte.
+        self.mpi = _checks.num_ranks("CfdDem", flow) > 1
         self._org = [float(v) for v in getattr(flow, "origin", (0.0, 0.0, 0.0))]
         gnx, gny, gnz = flow.global_cells if self.mpi else tuple(flow.cells)
         self.gnx, self.gny, self.gnz = gnx, gny, gnz

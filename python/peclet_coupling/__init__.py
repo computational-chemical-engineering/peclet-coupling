@@ -10,7 +10,7 @@ forces round-tripped through the dem host API).
 ResolvedCfdDem is the RESOLVED driver (Layer 4 of suite/docs/archive/ANALYTIC_SDF_GEOMETRY.md): each grain
 IS an analytic SDF instance in the flow solver's scene, the fluid resolves its surface, and the
 coupling is a surface-traction exchange with no drag correlation in it. Pure Python -- it needs no
-compiled kernels of its own.
+compiled kernels of its own. One rank only: CfdDem is the parallel driver.
 """
 # The compiled kernels are needed by the UNRESOLVED driver only. ResolvedCfdDem is pure Python
 # composing peclet.flow + peclet.dem -- it has no C++ dependency at all -- so a missing extension

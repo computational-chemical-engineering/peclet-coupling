@@ -27,6 +27,11 @@ nothing links them in C++. Per coupling step:
      default); add gravity/buoyancy; hand to dem;
   5. dem sub-steps at the DEM timestep, holding the fluid force constant.
 
+ONE RANK. This driver is not parallel: it installs the grains its own rank holds, so with a
+distributed flow or dem each rank would resolve different grains. The constructor raises RuntimeError
+then; `CfdDem`, the unresolved driver, is the one that runs on many ranks. A simulation of its own on
+every rank (a parameter study) is fine.
+
 WEAK, EXPLICIT COUPLING (spec: L4-R3). The fluid force is lagged by one fluid step. That is the
 documented v1; a strongly-coupled variant would iterate 3-5 inside the step.
 
@@ -61,7 +66,7 @@ class ResolvedCfdDem:
     """Resolved (geometry-resolving) CFD-DEM coupling of a `peclet.flow.Solver` scene and a
     `peclet.dem.Simulation` (see the module docstring for the physics: cut-cell IBM, the
     hydrodynamic-load exchange, the reaction-vs-traction force choice, and the torque
-    validation/caveat).
+    validation/caveat). One rank only; `CfdDem` (unresolved) is the parallel driver.
 
     This docstring documents the constructor.
 
@@ -130,6 +135,9 @@ class ResolvedCfdDem:
     TypeError
         If `periodic` is not a 3-sequence of bool, `flow`/`dem` is not a solver/simulation, or a
         number or flag has the wrong kind (a string flag is refused).
+    RuntimeError
+        If `flow` or `dem` is distributed over MPI ranks: this driver has no parallel form, `CfdDem`
+        has.
     """
 
     @_checks.arguments(_checks.resolved_cfd_dem)  # every argument as passed, before any conversion
@@ -137,6 +145,7 @@ class ResolvedCfdDem:
                  periodic=(True, True, True), gravity=(0.0, 0.0, 0.0), rho_p=None,
                  move_particles=True, buoyancy=True, apply_torque=False,
                  force_method="reaction"):
+        _checks.undistributed("ResolvedCfdDem", flow, dem)
         self.flow = flow
         self.dem = dem
         self.mu = float(mu)

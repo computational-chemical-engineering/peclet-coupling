@@ -16,6 +16,7 @@ import functools
 import inspect
 import math
 import numbers
+import os
 
 import numpy as np
 
@@ -107,6 +108,59 @@ def simulation(who, dem):
     """A peclet.dem.Simulation (duck-typed on what the drivers call first)."""
     if not all(hasattr(dem, a) for a in ("num_particles", "set_dt", "get_positions")):
         raise TypeError(f"{who}: dem must be a peclet.dem.Simulation, got {type(dem).__name__}")
+
+
+# The number of ranks a launcher started, as it tells every rank: Open MPI, MPICH / Intel MPI, srun.
+# The first one set counts: an mpirun inside an srun step is the one that started this process.
+_LAUNCHER_SIZE = ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "SLURM_STEP_NUM_TASKS")
+
+
+def _launched_ranks():
+    sizes = (os.environ.get(name, "") for name in _LAUNCHER_SIZE)
+    return next((int(v) for v in sizes if v.isdigit()), 1)
+
+
+def is_decomposed(flow):
+    """Whether this rank's flow solver holds a block of the grid and not the whole of it."""
+    return tuple(flow.cells) != tuple(flow.global_cells)
+
+
+def num_ranks(who, flow):
+    """The number of ranks of this run, from mpi4py; 1 with a peclet.flow built without MPI.
+
+    An mpi4py that cannot be imported, or that reports one rank, counts as one rank only when nothing
+    contradicts it: a launcher that started several ranks, or a flow solver that is already
+    decomposed, raises RuntimeError instead of letting every rank couple its own particles alone.
+    """
+    import peclet.flow
+    if not getattr(peclet.flow, "has_mpi", False):
+        return 1
+    cause = None
+    try:
+        from mpi4py import MPI
+        size = MPI.COMM_WORLD.Get_size()
+        problem = "reports one rank: it was built for another MPI than the one that started this run"
+    except Exception as exc:  # not installed, or its MPI library does not load
+        size, cause, problem = 1, exc, f"cannot be imported ({exc})"
+    if size == 1 and (_launched_ranks() > 1 or is_decomposed(flow)):
+        raise RuntimeError(
+            f"{who}: this run has more than one rank, but mpi4py, which the coupling needs to run on "
+            f"them, {problem}. Install an mpi4py built for this MPI, or start one rank.") from cause
+    return size
+
+
+def undistributed(who, flow, dem):
+    """Neither solver holds a part of a distributed simulation: for a driver without a parallel form."""
+    part = "flow holds a block of the grid" if is_decomposed(flow) else None
+    try:
+        dem.relax(0)  # moves nothing; a dem distributed over several ranks refuses its one-rank calls
+    except RuntimeError:
+        part = "dem holds a part of the particles (init_mpi)"
+    if part:
+        raise RuntimeError(
+            f"{who}: this driver runs on one rank only, and on this one {part}: it would couple the "
+            "particles of this rank and none of the others. Give each rank a simulation of its own, "
+            "or use the unresolved driver CfdDem, which is parallel.")
 
 
 def radius(who, value, n):

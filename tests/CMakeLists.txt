@@ -15,4 +15,10 @@ if(PECLET_COUPLING_TESTS)
            ${CMAKE_CURRENT_SOURCE_DIR}/test_input_validation.py)
   set_tests_properties(input_validation PROPERTIES
     ENVIRONMENT "PYTHONPATH=${_pp};PYTHONUNBUFFERED=1;OMP_PROC_BIND=false")
+  # The number of ranks and what each driver does with more than one: here on one rank; the script
+  # form runs under mpirun (README).
+  add_test(NAME rank_detection COMMAND ${Python_EXECUTABLE} -m pytest -q -p no:cacheprovider
+           ${CMAKE_CURRENT_SOURCE_DIR}/test_mpi_rank_detection.py)
+  set_tests_properties(rank_detection PROPERTIES
+    ENVIRONMENT "PYTHONPATH=${_pp};PYTHONUNBUFFERED=1;OMP_PROC_BIND=false")
 endif()

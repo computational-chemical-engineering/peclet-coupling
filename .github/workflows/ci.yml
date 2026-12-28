@@ -105,4 +105,4 @@ jobs:
           OMP_NUM_THREADS: "2"
           OMP_PROC_BIND: "false"
         run: |
-          python3 -m pytest tests -q -k "terminal or ergun or isotropy or input_validation" -p no:cacheprovider
+          python3 -m pytest tests -q -k "terminal or ergun or isotropy or input_validation or rank_detection" -p no:cacheprovider

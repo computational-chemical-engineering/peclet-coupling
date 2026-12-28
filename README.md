@@ -109,6 +109,10 @@ dem sub-steps at the DEM timestep with the load held constant (weak, explicit co
 load is lagged by one fluid step). Pure Python — no compiled kernels of its own, so it imports even
 without the `_coupling` extension.
 
+**One rank only.** The resolved driver has no parallel form: with a flow or dem distributed over MPI
+ranks its constructor raises `RuntimeError`. Several ranks may each run a simulation of their own. The
+parallel driver is the unresolved `CfdDem` ([Multi-rank coupling](#multi-rank-coupling)).
+
 The bridge is a pure identity in the caller's units (dem state in, force and torque out; no scale
 factor anywhere). The hydrodynamic torque is validated (a spinning sphere reproduces the Stokes
 torque `8πμa³Ω` to ~2–3 %) but `apply_torque` is **off by default**: dem's default inverse inertia is
@@ -152,7 +156,9 @@ Both cases pass identically on **host-openmp and CUDA (RTX 5080)**:
 each rank couples its **local block**, the deposit grid map is shifted by the block origin (so
 particles in global coordinates land locally), and cross-rank + periodic ghost deposits (void
 fraction + drag reaction) fold onto their owner with the reverse halo (`diagnostics.exchange_field_add`) instead
-of the single-rank NumPy fold.
+of the single-rank NumPy fold. The number of ranks comes from `mpi4py`; when it cannot be imported in a
+run on several ranks, or reports one rank there (an `mpi4py` of another MPI), the constructor raises
+instead of coupling each rank for itself.
 
 **One partition from construction on.** A coupled run owns ONE decomposition, chosen by the combined
 cost of the two codes: the weight field `1 + gamma * particle_count` over the global grid (fluid work
@@ -232,6 +238,7 @@ OMP_NUM_THREADS=4 OMP_PROC_BIND=false pytest tests -q -k "terminal or ergun or i
 python tests/test_fixed_bed_ergun.py
 # the test_mpi_*.py tests need an MPI build of flow + dem and mpi4py (they SKIP under pytest else):
 mpirun -np 2 python tests/test_mpi_fixed_bed_ergun.py
+# test_mpi_rank_detection.py runs under pytest (one rank) and under mpirun
 ```
 
 CI (`.github/workflows/ci.yml`) builds Kokkos (OpenMP), flow, dem and coupling from source and runs
