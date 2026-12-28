@@ -726,6 +726,11 @@ class CfdDem:
                                           self._fdrag, self._ufluid, fx, fy, fz, *gm, self._mu_i, self._rho_i,
                                           self._inv_vcell_i, self.drag_kind, self.porous,
                                           dt_exch, *grav_i)
+        else:
+            # The kernels clear these fields first. Without them the ghosts still hold the neighbors' values
+            # of the last step, which the exchange below would add to theirs, again in every step.
+            for f in (fx, fy, fz) + ((db,) if self.implicit_drag else ()):
+                f[...] = 0.0
         if self.implicit_drag:
             if self.mpi:
                 self._fold_domain(db)
