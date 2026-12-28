@@ -1,0 +1,278 @@
+"""Gas and grains exchange the same momentum: the drag on the grains is what the gas loses.
+
+flow keeps every velocity component on its own cell face and takes there the mean of the drag coefficient of
+the two cells. So the drag must see the mean of the two faces of a cell, spread with the weights with which
+the coefficient went to the grid. Until December 2026 it read the lower face alone, with the weights of the
+cell centers: half a cell away from the grain, and up to 1.6 % between gas and grains in an uneven bed.
+
+One rank under pytest; on several ranks as a script: mpirun -np 2 python tests/test_mpi_momentum_exchange.py
+"""
+import numpy as np
+import peclet.dem
+import peclet.flow
+import pytest
+from peclet.coupling import CfdDem
+
+try:
+    from mpi4py import MPI
+    COMM = MPI.COMM_WORLD if MPI.COMM_WORLD.Get_size() > 1 else None
+except Exception:
+    COMM = None
+
+MU, RHO = 1.0, 1.0
+
+
+def total(a):
+    s = np.asarray(a, dtype=np.float64).sum()
+    return float(s if COMM is None else COMM.allreduce(s))
+
+
+def largest(a):
+    m = float(np.abs(a).max()) if np.size(a) else 0.0
+    return m if COMM is None else COMM.allreduce(m, MPI.MAX)
+
+
+def host(a):
+    return a.get() if hasattr(a, "get") else np.asarray(a)
+
+
+def gas(cells, dt, bcs=(), sdf=None, body=(0.0, 0.0, 0.0), cls=peclet.flow.Solver):
+    """This rank's part of a gas in cells of size 1; `bcs`: arguments of set_domain_bc; `sdf(x, y, z)`: a solid."""
+    if COMM is None:
+        s = cls(*cells)
+    else:
+        s = cls(*peclet.flow.mpi_block(*cells)[1])
+    s.set_rho(RHO)
+    s.set_mu(MU)
+    s.set_dt(dt)
+    s.set_body_force(body)
+    for face, kind, velocity in bcs:
+        s.set_domain_bc(face, kind, velocity=velocity)
+    if COMM is not None:
+        s.init_mpi(*cells)
+    x = np.meshgrid(*s.cell_centers(), indexing="ij")
+    phi = np.full(x[0].shape, 10.0) if sdf is None else sdf(*x)
+    install = s.set_pressure_geometry if sdf is None else s.set_solid
+    install(np.asfortranarray(phi))
+    return s
+
+
+def grains(s, cells, pos, periodic, radius, vel=None, mass=None, gravity=(0.0, 0.0, 0.0)):
+    """The grains whose cell lies in this rank's block; fixed ones without a `mass`."""
+    pos = np.asarray(pos, dtype=np.float32)
+    vel = np.zeros_like(pos) if vel is None else np.asarray(vel, dtype=np.float32)
+    lo = np.array(s.block_origin() if COMM is not None else (0, 0, 0))
+    cell = np.floor(pos).astype(int)
+    mine = ((cell >= lo) & (cell < lo + np.array(s.cells))).all(axis=1)
+    n = int(mine.sum())
+    d = peclet.dem.Simulation(max(len(pos), 1))
+    d.initialize_shape("sphere", radius=float(np.max(radius)))
+    d.set_domain(extent=cells, periodic=periodic)
+    d.set_gravity(gravity)
+    d.set_solver_iterations(10, 8)
+    w = np.full((n, 1), 0.0 if mass is None else 1.0 / mass, np.float32)
+    d.set_positions(np.concatenate([pos[mine], w], axis=1))
+    d.set_velocities(vel[mine])
+    if COMM is not None and mass is not None:
+        d.init_mpi((0.0, 0.0, 0.0), tuple(float(c) for c in cells), cells, periodic)
+        d.enable_mpi_step(2.0 * float(np.max(radius)), rebalance_every=0)
+    return d, mine
+
+
+# ---- the drag on fixed beds is the pressure drop --------------------------------------------------
+
+BEDS = {"uniform": [0.5] * 6, "dense_below": [0.5] * 3 + [0.2] * 3, "dense_above": [0.2] * 3 + [0.5] * 3,
+        "alternating": [0.5, 0.2] * 3}
+
+
+def drag_over_pressure_drop(solid, axis, first, n=4, length=24, speed=0.1):
+    """Gas through a bed of layers with solid fractions `solid`, one grain in every cell center. On two ranks
+    the blocks meet at cell 16: a bed from cell 13 lies in both; one from cell 10 ends there, and a rank
+    without grains is its neighbor."""
+    cells = tuple(length if a == axis else n for a in range(3))
+    along = tuple(speed * (a == axis) for a in range(3))
+    s = gas(cells, 0.5, [("-" + "xyz"[axis], "inflow", along), ("+" + "xyz"[axis], "outflow", (0.0, 0.0, 0.0))])
+    layers = [np.arange(first, first + len(solid)) if a == axis else np.arange(n) for a in range(3)]
+    pos = np.stack([c.ravel() for c in np.meshgrid(*layers, indexing="ij")], axis=1) + 0.5
+    r = (3.0 * np.array(solid) / (4.0 * np.pi)) ** (1.0 / 3.0)
+    radius = r[pos[:, axis].astype(int) - first]
+    periodic = tuple(a != axis for a in range(3))
+    d, mine = grains(s, cells, pos, periodic, radius)
+    c = CfdDem(s, d, fluid_dt=0.5, mu=MU, rho=RHO, radius=radius[mine], drag="gidaspow", periodic=periodic,
+               move_particles=False)
+    for _ in range(80):
+        c.step()
+    p, x = np.moveaxis(s.get_p(), axis, 0), s.cell_centers()[axis]
+    below, above = (total(p[np.isclose(x, at + 0.5)]) for at in (first - 2, first + len(solid) + 2))
+    return total(c.last_drag[:, axis]) / (below - above)
+
+
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+@pytest.mark.parametrize("axis", (0, 1, 2))
+@pytest.mark.parametrize("bed", BEDS)
+def test_the_drag_on_a_fixed_bed_is_the_pressure_drop(bed, axis):
+    ratio = drag_over_pressure_drop(BEDS[bed], axis, first=10 if axis == 1 else 13)
+    assert abs(ratio - 1.0) <= 2e-4, ratio
+
+
+# ---- the balance of one evaluation, grain by grain and in the sum ---------------------------------
+
+CASES = {"periodic": {}, "incompressible": {"porous": False}, "explicit": {"implicit_drag": False},
+         "walls": {"walls": True}, "solid": {"solid": True}, "solid_incompressible": {"solid": True, "porous": False},
+         "colocated": {"colocated": True, "porous": False},
+         "colocated_walls": {"colocated": True, "porous": False, "walls": True}}   # porous is staggered only
+
+
+def cloud(walls=False, solid=False, colocated=False, **options):
+    """A random cloud of fixed grains in a moving gas, after a few steps; the coupling and its grains."""
+    n = 16
+    rng = np.random.default_rng(3)
+    pos = rng.uniform(0.02, n - 0.02, size=(3000, 3))
+    if solid:
+        pos = pos[np.linalg.norm(pos - n / 2, axis=1) > 4.3]
+    sphere = (lambda x, y, z: np.sqrt((x - n / 2) ** 2 + (y - n / 2) ** 2 + (z - n / 2) ** 2) - 4.0) if solid else None
+    still = (0.0, 0.0, 0.0)
+    bcs = [(f, "wall", still) for f in ("-x", "+x", "-z")] + [("+z", "wall", (1.0, 0.5, 0.0))] if walls else []
+    cls = peclet.flow.SolverColocated if colocated else peclet.flow.Solver
+    s = gas((n, n, n), 0.05, bcs, sphere, (0.7, 0.4, 1.0), cls)
+    periodic = (not walls, True, not walls)
+    d, mine = grains(s, (n, n, n), pos, periodic, 0.3)
+    c = CfdDem(s, d, fluid_dt=0.05, mu=MU, rho=RHO, radius=0.3, drag="stokes", periodic=periodic,
+               move_particles=False, **options)
+    for _ in range(5):
+        c.step()
+    return s, d, c, periodic
+
+
+def loss_of_the_gas(s, c, axis, periodic):
+    """What flow takes from the gas along `axis` with the fields of the last drag evaluation, over all faces:
+    the coefficient times the velocity of the face, minus the target; both are means of the two cells."""
+    inner = tuple(slice(c.g, c.g + n) for n in s.cells)
+    source = total(host(c._fv(("force_x", "force_y", "force_z")[axis]))[inner])
+    if not c.implicit_drag:
+        return -source
+    u = np.array(host(c._fv("uvw"[axis])))
+    if isinstance(s, peclet.flow.SolverColocated):
+        mean = u[inner]
+    else:
+        upper = np.roll(u, -1, axis)
+        if not periodic[axis] and s.cell_centers()[axis][-1] > 15.0:   # the face on the wall: gas at rest
+            last = tuple(c.g + s.cells[a] - 1 if a == axis else slice(None) for a in range(3))
+            upper[last] = 0.0
+        mean = 0.5 * (u + upper)[inner]
+    return total(host(c._fv("drag_beta"))[inner] * mean) - source
+
+
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+@pytest.mark.parametrize("case", CASES)
+def test_one_evaluation_takes_from_the_gas_what_the_grains_get(case):
+    """And `last_slip` is the velocity of that drag: Stokes' drag is 6 pi mu r times it (porous: over eps)."""
+    s, d, c, periodic = cloud(**CASES[case])
+    pos, vel = c._particles()
+    c._update_void_fraction(pos)
+    c._compute_forces(pos, vel)
+    drag = np.asarray(c.last_drag, dtype=np.float64)
+    scale = max(total(np.abs(drag[:, a])) for a in range(3))
+    for a in range(3):
+        assert abs(loss_of_the_gas(s, c, a, periodic) - total(drag[:, a])) <= 1e-6 * scale, a
+    slip = np.asarray(c.last_slip, dtype=np.float64)
+    stokes = np.full(len(drag), 6.0 * np.pi * MU * 0.3)
+    if c.porous:
+        stokes = np.linalg.norm(drag, axis=1) / np.linalg.norm(slip, axis=1)
+    assert largest(drag - stokes[:, None] * slip) <= 1e-6 * largest(drag)
+
+
+# ---- the velocity that the drag sees --------------------------------------------------------------
+
+def duct(cls, cells=(8, 4, 24)):
+    """Developing flow in a duct between walls at -x and +x, from the inflow at -z to the outflow at +z, with
+    grains too small to matter in the first, a middle and the last cell. The slip, and the cells of the grains."""
+    still, periodic = (0.0, 0.0, 0.0), (False, True, False)
+    s = gas(cells, 0.5, [("-x", "wall", still), ("+x", "wall", still), ("-z", "inflow", (0.0, 0.0, 1.0)),
+                         ("+z", "outflow", still)], cls=cls)
+    pos = np.array([(x + 0.5, y + 0.5, z) for z in (0.1, 0.5, 11.5, 23.5, 23.9) for x in range(8) for y in range(4)])
+    d, mine = grains(s, cells, pos, periodic, 1e-3)
+    c = CfdDem(s, d, fluid_dt=0.5, mu=MU, rho=RHO, radius=1e-3, drag="stokes", periodic=periodic,
+               move_particles=False, porous=False)
+    for _ in range(60):
+        c.step()
+    at, vel = c._particles()
+    c._compute_forces(at, vel)
+    return s, c, np.floor(pos[mine]).astype(int)
+
+
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+@pytest.mark.skipif(COMM is not None, reason="one rank: reads the whole velocity field")
+@pytest.mark.parametrize("cls", (peclet.flow.Solver, peclet.flow.SolverColocated))
+def test_a_grain_in_a_cell_center_sees_the_mean_of_the_two_faces(cls):
+    """Also in the first and the last cell, and below or above their centers: the velocity of that cell. The
+    flow is developed at the outlet: what leaves there is what enters the last cell."""
+    s, c, cell = duct(cls)
+    u, w = s.get_u(), s.get_w()
+    if cls is peclet.flow.Solver:
+        u = 0.5 * (u + np.concatenate([u[1:], np.zeros_like(u[:1])]))
+        w = 0.5 * (w + np.concatenate([w[:, :, 1:], w[:, :, -1:]], axis=2))
+    assert np.ptp(w[:, 0, 23]) > 0.5   # a profile, unlike the inflow
+    for a, field in ((0, u), (2, w)):
+        assert np.abs(c.last_slip[:, a] - field[tuple(cell.T)]).max() <= 1e-4
+
+
+# ---- a closed box ---------------------------------------------------------------------------------
+
+def closed_box(dt=0.1, steps=200, porous=False, implicit_drag=True, gravity=0.01, mu=0.01):
+    """Grains fall through gas in a periodic box, denser in its lower half. Momentum along z, over the drag times
+    the time: what the grains gained beyond weight and drag, what the gas gained beyond the opposite drag, and
+    the part of the latter that is the lag of the implicit drag (the gas pays with its velocity at the end of the
+    step, the grains get that of its start)."""
+    cells, r, rho_p = (8, 8, 16), 0.25, 20.0
+    mass = rho_p * 4.0 / 3.0 * np.pi * r ** 3
+    rng = np.random.default_rng(5)
+    lattice = [np.arange(2 * n) / 2.0 + 0.25 for n in cells]
+    x = np.stack([a.ravel() for a in np.meshgrid(*lattice, indexing="ij")], axis=1)
+    x = x[rng.random(len(x)) < np.where(x[:, 2] < cells[2] / 2, 0.6, 0.15)]
+    s = gas(cells, dt)
+    s.set_mu(mu)
+    periodic, down = (True, True, True), (0.0, 0.0, -gravity)
+    d, mine = grains(s, cells, x, periodic, 0.99 * r, mass=mass, gravity=down)
+    c = CfdDem(s, d, fluid_dt=dt, mu=mu, rho=RHO, radius=r, drag="gidaspow", periodic=periodic, porous=porous,
+               implicit_drag=implicit_drag, gravity=down, dem_substeps=4)
+    drag, lag = 0.0, 0.0
+
+    def faces(cell):
+        return 0.5 * (cell + np.roll(cell, 1, 2))[tuple(slice(c.g, c.g + n) for n in s.cells)]
+
+    for _ in range(steps):
+        before = s.get_w()
+        c.step()
+        drag += total(c.last_drag[:, 2]) * dt
+        if implicit_drag:
+            lag -= dt * total(faces(host(c._fv("drag_beta"))) * (s.get_w() - before))
+    of_gas = RHO * total(s.get_w() * (faces(host(c.last_eps)) if porous else 1.0))
+    of_grains = mass * total(np.asarray(d.get_velocities())[:, 2].astype(np.float64))
+    weight = mass * len(x) * gravity * dt * steps
+    return (of_grains + weight - drag) / drag, (of_gas + drag) / drag, lag / drag
+
+
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+def test_the_momentum_of_a_closed_box_changes_by_the_weight_alone():
+    """The grains to the accuracy of dem's single precision, the gas to round-off with the explicit reaction."""
+    grain, of_gas, lag = closed_box(implicit_drag=False)
+    assert abs(grain) <= 1e-4 and abs(of_gas) <= 1e-9, (grain, of_gas)
+
+
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+def test_the_lag_is_what_the_implicit_drag_adds_in_a_closed_box():
+    """The implicit drag does not close the balance of a box that starts from rest: the lag is 4.5 % here and of
+    first order in the time step. The rest is the change of the gas velocity in the projection."""
+    grain, of_gas, lag = closed_box()
+    assert abs(grain) <= 1e-4 and abs(of_gas - lag) <= 3e-4, (grain, of_gas, lag)
+
+
+if __name__ == "__main__":
+    import sys
+    code = pytest.main([__file__, "-q", "-p", "no:cacheprovider", "--tb=short"])
+    if COMM is not None:
+        code = COMM.allreduce(int(code), MPI.MAX)
+        if COMM.Get_rank() == 0:
+            print(f"MOMENTUM EXCHANGE (np={COMM.Get_size()}): {'PASS' if code == 0 else 'FAIL'}")
+    sys.exit(int(code))

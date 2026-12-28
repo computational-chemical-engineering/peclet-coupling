@@ -20,6 +20,11 @@ if(PECLET_COUPLING_TESTS)
            ${CMAKE_CURRENT_SOURCE_DIR}/test_velocity_iterations.py)
   set_tests_properties(velocity_iterations PROPERTIES
     ENVIRONMENT "PYTHONPATH=${_pp};PYTHONUNBUFFERED=1;OMP_PROC_BIND=false")
+  # Gas and grains exchange the same momentum: a pytest file; on several ranks the script form (README).
+  add_test(NAME momentum_exchange COMMAND ${Python_EXECUTABLE} -m pytest -q -p no:cacheprovider
+           ${CMAKE_CURRENT_SOURCE_DIR}/test_mpi_momentum_exchange.py)
+  set_tests_properties(momentum_exchange PROPERTIES
+    ENVIRONMENT "PYTHONPATH=${_pp};PYTHONUNBUFFERED=1;OMP_PROC_BIND=false")
   # The bed of examples/fluidized_bed.py: drag, load of floor and walls, weight (a pytest file, about 2 minutes).
   add_test(NAME fluidized_bed COMMAND ${Python_EXECUTABLE} -m pytest -q -p no:cacheprovider
            ${CMAKE_CURRENT_SOURCE_DIR}/test_fluidized_bed.py)
