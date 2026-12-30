@@ -21,18 +21,20 @@ and CfdDem runs the distributed deposit-fold + gather + distributed DEM step (se
 
 Output: the height of the bed, the drag on the grains over their weight, and the part of the weight that
 floor and walls carry. Well below the minimum fluidization velocity (U_mf, about 0.25 m/s here) the bed is
-packed and keeps its height; above it the bed expands and slugs, and its height goes up and down. --sweep:
+packed and keeps its height; above it the bed expands and slugs, and its height goes up and down. --sweep,
+one run each, means over 0.3 s (December 2026: flow e55310d and dem 27b7e48, both later than release 1.5.0):
 
     U/U_mf            0     0.5   1.0   1.5   2.0   2.5
-    bed height [mm]   5.4   5.6   6.3   7.6   9.1   9.8
-    drag/weight       0.01  0.66  0.74  0.72  0.79  0.85
+    bed height [mm]   5.9   5.9   5.9   6.6   8.8   12.2
+    drag/weight       0.00  0.40  0.84  0.83  0.85  0.80
+
+Above U_mf the bed goes up and down as a whole: a mean over 0.3 s is good to about 0.03 of the weight.
 
 What to expect of the drag: the vessel is narrow, 5 cells or 25 grains wide, and the bed only 3 cells high.
-In the mean the gas carries 78 % of the weight, the distributor 20 % and the friction of the side wall 2 %
-(measured inside dem over 0.3 s); together they are the weight. The part on the distributor belongs to the
-lowest grains and does not grow with the bed: with periodic sides (0.1 mm grains) it was 9 % for a bed of 5
-cells and 5 % for one of 10. A cylinder this narrow also takes in less gas than the inflow velocity times its
-cross-section: 82 % here, 99 % at a radius of 8 cells.
+In the mean the gas carries 80 % of the weight at 1.8 U_mf, floor and walls the rest. The part on the floor
+belongs to the lowest grains and does not grow with the bed: in a bed of 10 cells of 3 grain diameters, in a
+vessel 10 cells wide, floor and walls carry 10 %. A cylinder this narrow also takes in less gas than the
+inflow velocity times its cross-section: 79 % here, 99 % at a radius of 8 cells.
 
 The numbers of this example before December 2026 (dp 0.2, mu 0.05, g 2e-3, rho_p 40, U 0.08 to 0.30 in
 units of their own) did not describe a fluidized bed: the minimum fluidization velocity is 5.3e-5 and a
