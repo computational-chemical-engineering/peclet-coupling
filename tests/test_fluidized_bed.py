@@ -1,12 +1,13 @@
-"""The bed of examples/fluidized_bed.py is a fluidized bed: a slow test, about 2 minutes.
+"""The bed of examples/fluidized_bed.py is a fluidized bed: a slow test, 2 to 3 minutes.
 
 Three limits, wide on purpose, in means over the run after its start:
 - the drag is 0.6 to 1.02 of the weight: the gas carries the bed. With the numbers that the example had
   before (U = 1500 U_mf) it was 660 weights in the second step;
 - floor and walls carry between -0.02 and 0.4 of it: the lid does not hold the bed down;
-- drag and load together are the weight within 2 %. This holds by construction up to the change of the
+- drag and load together are the weight within 5 %. This holds by construction up to the change of the
   grains' momentum, from which the load is computed (dem does not hand out its wall forces): it only says
-  that the run is long enough for a mean (windows of 0.3 s in a longer run: 1.1 % at most).
+  that the run is long enough for a mean. The bed goes up and down as a whole, with 0.05 m/s r.m.s.: in
+  two runs of 3 s, windows of 0.4 s miss the weight by 1.9 % r.m.s., 4.0 % at most.
 The gas has no buoyancy worth counting (rho_g / rho_p = 5e-4).
 """
 import importlib.util
@@ -25,11 +26,11 @@ def load_example():
 
 def test_the_gas_carries_the_bed():
     example = load_example()
-    # the example's run with twice its time step and half its steps
-    P = type("Params", (example.Params,), {"fluid_dt": 1.0e-3, "steps": 375, "skip": 75})
+    # the example's bed over 0.4 s after the start, with twice its fluid and four times its dem time step
+    P = type("Params", (example.Params,), {"fluid_dt": 1.0e-3, "dem_substeps": 5, "steps": 475, "skip": 75})
     assert 1.5 < P.U_in / example.minimum_fluidization_velocity(P) < 2.5
     r = example.run(P())
-    assert abs(r["drag"] + r["load"] - 1.0) < 0.02, r
+    assert abs(r["drag"] + r["load"] - 1.0) < 0.05, r
     assert 0.6 < r["drag"] < 1.02, r
     assert -0.02 < r["load"] < 0.4, r
     assert 0.8 * P.n_bed < r["height"] < 2.0 * P.n_bed, r
