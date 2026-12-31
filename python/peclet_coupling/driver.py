@@ -388,7 +388,7 @@ class CfdDem:
         self._setBlockOrigin(bo)
         nx, ny, nz = flow.cells  # LOCAL block dims under MPI
         self.nx, self.ny, self.nz = nx, ny, nz
-        self._outer_faces = False  # flow has not written the outer faces of this block yet
+        self._outer_faces = False  # flow may not have written the outer faces of this block yet
         self.ex, self.ey, self.ez = nx + 2 * self.g, ny + 2 * self.g, nz + 2 * self.g
         # Smoothing under MPI: a local block face that is an INTERIOR rank boundary is not a wall —
         # the diffusion sweep must read the halo ghost there (bit set), while faces on the GLOBAL
@@ -560,18 +560,22 @@ class CfdDem:
         face of the last cell is a ghost of flow. On a periodic or rank side the exchange fills it. On a
         non-periodic side it holds the value that flow left there (wall, inflow or outflow), which the
         exchange wraps to the opposite side: it is put back at once, for this mean and for whoever reads
-        flow's field next. Until flow has made a step on this block it has left none, and the wrapped
-        value stands in."""
+        flow's field next. Until the driver has made a step on this block that value may be missing (flow does
+        not say), and the lower face of the cell stands in."""
         g, dims, gdims = self.g, (self.nx, self.ny, self.nz), (self.gnx, self.gny, self.gnz)
         faces = [self._fv(name) for name in _FACE_VELOCITY]
         outer = {a: faces[a][_sl(a, dims[a] + g)].copy() for a in range(3)
-                 if self._outer_faces and not self.periodic[a] and self._blo[a] + dims[a] == gdims[a]}
+                 if self._staggered and not self.periodic[a] and self._blo[a] + dims[a] == gdims[a]}
         for name in _FACE_VELOCITY:
             self._diag.exchange_field(name)
         for a, face in outer.items():
             faces[a][_sl(a, dims[a] + g)] = face
         cells = [self._fv(name) for name in _CELL_VELOCITY] if self.mpi else self._ucell
         self._c.cell_velocity(*faces, *cells, self.ex, self.ey, self.ez, g, self._staggered)
+        if not self._outer_faces:
+            for a in outer:
+                last = _sl(a, dims[a] + g - 1)
+                cells[a][last] = faces[a][last]
         for a, cell in enumerate(cells):
             if not self.mpi:
                 self._fill(cell)
@@ -672,6 +676,10 @@ class CfdDem:
           - always folds the `force_x`/`force_y`/`force_z` momentum-feedback fields (`-F / Vcell`)
             onto the owning fluid cells, across periodic images or MPI ranks;
           - sets `last_slip` to the fluid velocity that the drag law saw, minus `vel`.
+
+        In the last cell at a non-periodic side the velocity is that of the cell's lower face until
+        `step()` has been called once, and again after `rebalance()` until the next `step()`; in a loop of
+        your own with `flow.step()` it stays so. flow does not say whether its outer face is up to date.
 
         Parameters
         ----------

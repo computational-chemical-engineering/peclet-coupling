@@ -325,6 +325,36 @@ def test_an_evaluation_between_two_steps_does_not_touch_the_gas(porous):
     assert largest([largest(a - b) for a, b in zip(*fields)]) == 0.0
 
 
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+def test_until_the_driver_has_made_a_step_the_lower_face_stands_in_at_the_outlet():
+    """flow does not say whether its outer faces are of its last step. So a gas that flow has developed alone,
+    or in a loop of the public calls, is seen in the last cell at its lower face, never at the wall below."""
+    s, c = outlet(steps=5)
+    velocity = []
+    for _ in range(3):
+        velocity.append(evaluate(c))
+        s.step()
+    assert velocity == pytest.approx([INNER_FACE] * 3, abs=1e-5)
+    c.step()
+    c.step()
+    assert seen(c) == pytest.approx(LAST_CELL, abs=1e-5)
+
+
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+@pytest.mark.skipif(COMM is None, reason="a repartition needs several ranks")
+def test_the_lower_face_stands_in_after_a_repartition():
+    """For one evaluation: flow moves the cells of its blocks, not their outer faces."""
+    s, c = outlet(mass=1e9, move_particles=True)
+    velocity = []
+    for _ in range(5):
+        c.step()
+    c.rebalance()
+    for _ in range(3):
+        c.step()
+        velocity.append(seen(c))
+    assert velocity == pytest.approx([INNER_FACE, LAST_CELL, LAST_CELL], abs=1e-5)
+
+
 # ---- a closed box ---------------------------------------------------------------------------------
 
 def closed_box(dt=0.1, steps=200, porous=False, implicit_drag=True, gravity=0.01, mu=0.01):
