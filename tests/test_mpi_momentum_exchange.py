@@ -7,6 +7,8 @@ cell centers: half a cell away from the grain, and up to 1.6 % between gas and g
 
 One rank under pytest; on several ranks as a script: mpirun -np 2 python tests/test_mpi_momentum_exchange.py
 """
+import gc
+
 import numpy as np
 import peclet.dem
 import peclet.flow
@@ -20,6 +22,16 @@ except Exception:
     COMM = None
 
 MU, RHO = 1.0, 1.0
+
+
+@pytest.fixture(autouse=True)
+def solvers_end_together():
+    """A flow solver gives its MPI memory back when it is deleted, which all ranks must do at the same time. A
+    test that catches an exception, or fails, leaves its solvers to Python's cyclic collector, which runs at
+    another moment on each rank: a run on several ranks then hangs. So it runs between the tests only."""
+    if COMM is not None:
+        gc.disable()
+        gc.collect()
 
 
 def total(a):
@@ -121,21 +133,23 @@ def test_the_drag_on_a_fixed_bed_is_the_pressure_drop(bed, axis):
 @pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
 @pytest.mark.parametrize("porous", (True, False))
 def test_a_neighbor_without_grains_adds_nothing(porous):
-    """The coefficient on the grid is that of the grains in every step, also where the bed ends at the block of
-    a rank without grains (two ranks: cells 16 to 23). That rank used to keep the values of flow's exchange in
-    its ghosts, and to add them to the bed again, more in every step."""
-    cells, still = (4, 4, 24), (0.0, 0.0, 0.0)
+    """The coefficient on the grid is that of the grains in every step, and the target of the drag the
+    coefficient times their velocity (they do not move, but dem has a velocity for them). Also where the bed ends
+    at the block of a rank without grains (two ranks: cells 16 to 23). That rank used to keep the values of
+    flow's exchange in its ghosts, and to add them to the bed again, more in every step."""
+    cells, still, of_grains = (4, 4, 24), (0.0, 0.0, 0.0), (0.02, -0.03, 0.05)
     s = gas(cells, 0.5, [("-z", "inflow", (0.0, 0.0, 0.1)), ("+z", "outflow", still)])
     pos = np.stack([a.ravel() for a in np.meshgrid(range(4), range(4), range(10, 16), indexing="ij")], axis=1) + 0.5
-    d, mine = grains(s, cells, pos, (True, True, False), 0.4)
+    d, mine = grains(s, cells, pos, (True, True, False), 0.4, vel=np.tile(of_grains, (len(pos), 1)))
     c = CfdDem(s, d, fluid_dt=0.5, mu=MU, rho=RHO, radius=0.4, drag="stokes", periodic=(True, True, False),
                move_particles=False, porous=porous)
     inner = tuple(slice(c.g, c.g + n) for n in s.cells)
     of_the_grains = len(pos) * 6.0 * np.pi * MU * 0.4 / (1.0 if not porous else 1.0 - 4.0 / 3.0 * np.pi * 0.4 ** 3)
-    c.step()   # from rest: no slip, no coefficient
-    for _ in range(4):
+    for _ in range(5):
         c.step()
         assert total(host(c._fv("drag_beta"))[inner]) == pytest.approx(of_the_grains, rel=1e-6)
+        for name, velocity in zip(("force_x", "force_y", "force_z"), of_grains):
+            assert total(host(c._fv(name))[inner]) == pytest.approx(of_the_grains * velocity, rel=1e-6), name
 
 
 # ---- the balance of one evaluation, grain by grain and in the sum ---------------------------------
