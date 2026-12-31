@@ -36,8 +36,9 @@ def host(a):
     return a.get() if hasattr(a, "get") else np.asarray(a)
 
 
-def gas(cells, dt, bcs=(), sdf=None, body=(0.0, 0.0, 0.0), cls=peclet.flow.Solver):
-    """This rank's part of a gas in cells of size 1; `bcs`: arguments of set_domain_bc; `sdf(x, y, z)`: a solid."""
+def gas(cells, dt, bcs=(), sdf=None, body=(0.0, 0.0, 0.0), cls=peclet.flow.Solver, cutcell=True):
+    """This rank's part of a gas in cells of size 1; `bcs`: arguments of set_domain_bc; `sdf(x, y, z)`: a solid,
+    with cut cells or as a staircase."""
     if COMM is None:
         s = cls(*cells)
     else:
@@ -52,8 +53,10 @@ def gas(cells, dt, bcs=(), sdf=None, body=(0.0, 0.0, 0.0), cls=peclet.flow.Solve
         s.init_mpi(*cells)
     x = np.meshgrid(*s.cell_centers(), indexing="ij")
     phi = np.full(x[0].shape, 10.0) if sdf is None else sdf(*x)
-    install = s.set_pressure_geometry if sdf is None else s.set_solid
-    install(np.asfortranarray(phi))
+    if sdf is None:
+        s.set_pressure_geometry(np.asfortranarray(phi))
+    else:
+        s.set_solid(np.asfortranarray(phi), cutcell)
     return s
 
 
@@ -139,11 +142,13 @@ def test_a_neighbor_without_grains_adds_nothing(porous):
 
 CASES = {"periodic": {}, "incompressible": {"porous": False}, "explicit": {"implicit_drag": False},
          "walls": {"walls": True}, "solid": {"solid": True}, "solid_incompressible": {"solid": True, "porous": False},
+         "solid_explicit": {"solid": True, "implicit_drag": False}, "solid_walls": {"solid": True, "walls": True},
+         "solid_staircase": {"solid": True, "porous": False, "cutcell": False},
          "colocated": {"colocated": True, "porous": False},
          "colocated_walls": {"colocated": True, "porous": False, "walls": True}}   # porous is staggered only
 
 
-def cloud(walls=False, solid=False, colocated=False, **options):
+def cloud(walls=False, solid=False, colocated=False, cutcell=True, **options):
     """A random cloud of fixed grains in a moving gas, after a few steps; the coupling and its grains."""
     n = 16
     rng = np.random.default_rng(3)
@@ -154,7 +159,7 @@ def cloud(walls=False, solid=False, colocated=False, **options):
     still = (0.0, 0.0, 0.0)
     bcs = [(f, "wall", still) for f in ("-x", "+x", "-z")] + [("+z", "wall", (1.0, 0.5, 0.0))] if walls else []
     cls = peclet.flow.SolverColocated if colocated else peclet.flow.Solver
-    s = gas((n, n, n), 0.05, bcs, sphere, (0.7, 0.4, 1.0), cls)
+    s = gas((n, n, n), 0.05, bcs, sphere, (0.7, 0.4, 1.0), cls, cutcell)
     periodic = (not walls, True, not walls)
     d, mine = grains(s, (n, n, n), pos, periodic, 0.3)
     c = CfdDem(s, d, fluid_dt=0.05, mu=MU, rho=RHO, radius=0.3, drag="stokes", periodic=periodic,
@@ -188,6 +193,8 @@ def loss_of_the_gas(s, c, axis, periodic):
 def test_one_evaluation_takes_from_the_gas_what_the_grains_get(case):
     """And `last_slip` is the velocity of that drag: Stokes' drag is 6 pi mu r times it (porous: over eps)."""
     s, d, c, periodic = cloud(**CASES[case])
+    inner = tuple(slice(c.g, c.g + n) for n in s.cells)
+    assert total(host(c._fv("sdf"))[inner] < 0.0) == (280 if "solid" in case else 0)   # cells inside the sphere
     pos, vel = c._particles()
     c._update_void_fraction(pos)
     c._compute_forces(pos, vel)
