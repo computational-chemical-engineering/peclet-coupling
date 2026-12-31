@@ -48,19 +48,24 @@ def host(a):
     return a.get() if hasattr(a, "get") else np.asarray(a)
 
 
-def gas(cells, dt, bcs=(), sdf=None, body=(0.0, 0.0, 0.0), cls=peclet.flow.Solver, cutcell=True):
+def gas(cells, dt, bcs=(), sdf=None, body=(0.0, 0.0, 0.0), cls=peclet.flow.Solver, cutcell=True, inlet=None):
     """This rank's part of a gas in cells of size 1; `bcs`: arguments of set_domain_bc; `sdf(x, y, z)`: a solid,
-    with cut cells or as a staircase. Neither `sdf` nor `cutcell`: no geometry."""
+    with cut cells or as a staircase. Neither `sdf` nor `cutcell`: no geometry. `inlet(x, y)`: the velocity along
+    z of the gas that comes in at +z."""
     if COMM is None:
-        s = cls(*cells)
+        first, s = (0, 0, 0), cls(*cells)
     else:
-        s = cls(*peclet.flow.mpi_block(*cells)[1])
+        first, block = peclet.flow.mpi_block(*cells)
+        s = cls(*block)
     s.set_rho(RHO)
     s.set_mu(MU)
     s.set_dt(dt)
     s.set_body_force(body)
     for face, kind, velocity in bcs:
         s.set_domain_bc(face, kind, velocity=velocity)
+    if inlet is not None:
+        x, y = np.meshgrid(*(first[a] + np.arange(s.cells[a]) + 0.5 for a in (0, 1)), indexing="ij")
+        s.set_domain_bc_profile("+z", np.stack([0.0 * x, 0.0 * x, inlet(x, y)], axis=2))
     if COMM is not None:
         s.init_mpi(*cells)
     x = np.meshgrid(*s.cell_centers(), indexing="ij")
@@ -417,6 +422,33 @@ def test_the_lower_face_stands_in_after_a_repartition():
         c.step()
         velocity.append(seen(c))
     assert velocity == pytest.approx([INNER_FACE, LAST_CELL, LAST_CELL], abs=1e-5)
+
+
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+def test_a_grain_between_two_blocks_at_an_inlet_with_a_profile():
+    """Gas comes in from above, faster along x. A grain between two cells of the last layer sees the mean of both,
+    also where the second one lies in another rank's block: flow knows the inlet velocity over its own block only,
+    so the driver takes that cell from the neighbor."""
+    def inlet(x, y):
+        return -1.0 - x / 24.0
+
+    cells, periodic = (24, 4, 8), (False, True, False)
+    s = gas(cells, 0.5, [("-x", "wall", STILL), ("+x", "wall", STILL), ("-z", "outflow", STILL)], inlet=inlet)
+    pos = np.array([(x, y + 0.5, 7.5) for x in range(1, 24) for y in range(4)])
+    d, mine = grains(s, cells, pos, periodic, 1e-3)
+    c = CfdDem(s, d, fluid_dt=0.5, mu=MU, rho=RHO, radius=1e-3, drag="stokes", periodic=periodic,
+               move_particles=False, porous=False)
+    for _ in range(3):
+        c.step()
+    lower = np.zeros((24, 4))   # the lower faces of the last cells
+    at = s.block_origin() if COMM is not None else (0, 0, 0)
+    if at[2] + s.cells[2] == 8:
+        lower[at[0]:at[0] + s.cells[0], at[1]:at[1] + s.cells[1]] = s.get_w()[:, :, -1]
+    if COMM is not None:
+        lower = COMM.allreduce(lower)
+    cell = 0.5 * (lower + inlet(np.arange(24) + 0.5, None)[:, None])
+    evaluate(c)
+    assert largest(c.last_slip[:, 2] - (0.5 * (cell[1:] + cell[:-1])).ravel()[mine]) <= 1e-6
 
 
 # ---- a closed box ---------------------------------------------------------------------------------

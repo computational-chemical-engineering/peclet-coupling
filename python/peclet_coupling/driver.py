@@ -586,7 +586,8 @@ class CfdDem:
             if not self.mpi:
                 self._fill(cell)
                 continue
-            if self._staggered and not self.periodic[a]:  # the neighbors' cells at the outer face
+            # The neighbors' cells at the outer face: flow knows an inlet profile over its own block only.
+            if self._staggered and not self.periodic[a]:
                 self._diag.exchange_field(_CELL_VELOCITY[a])
             self._fill_domain(cell)
         return cells
