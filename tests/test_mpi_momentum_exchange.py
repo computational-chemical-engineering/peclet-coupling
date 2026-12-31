@@ -257,6 +257,74 @@ def test_a_uniform_gas_is_seen_as_such_everywhere(inflow, steps):
     assert largest(c.last_slip - np.float32([0.0, 0.0, w])) <= (1e-7 if steps == 0 else 1e-5)
 
 
+STILL = (0.0, 0.0, 0.0)
+OUT_AT_THE_TOP = [("-x", "inflow", (1.0, 0.0, 0.0)), ("+x", "wall", STILL), ("-z", "wall", STILL),
+                  ("+z", "outflow", STILL)]
+LAST_CELL, INNER_FACE = 2.9375, 2.875   # gas in at 1.0 through 24 layers and out over 8 cells: 3.0 at the outlet
+
+
+def outlet(cells=(8, 4, 24), steps=0, mass=None, **options):
+    """Gas that comes in at -x and leaves at +z, with a grain in the center of each cell at the outlet, too
+    small to matter; after `steps` steps of flow alone. The gas and the coupling."""
+    s = gas(cells, 0.5, OUT_AT_THE_TOP)
+    for _ in range(steps):
+        s.step()
+    pos = np.array([(x + 0.5, y + 0.5, cells[2] - 0.5) for x in range(cells[0]) for y in range(cells[1])])
+    d, _ = grains(s, cells, pos, (False, True, False), 1e-3, mass=mass)
+    return s, CfdDem(s, d, fluid_dt=0.5, mu=MU, rho=RHO, radius=1e-3, drag="stokes", dem_substeps=1,
+                     periodic=(False, True, False), **{"move_particles": False, "porous": False, **options})
+
+
+def evaluate(c):
+    """One evaluation of the drag with the public calls, and the mean velocity along z that it saw."""
+    pos, vel = c._particles()
+    c.update_void_fraction(pos)
+    c.compute_forces(pos, vel)
+    return seen(c)
+
+
+def seen(c):
+    return total(c.last_slip[:, 2]) / total(len(c.last_slip))
+
+
+def leaving(s, c):
+    """The flow through the outlet of outlet(), read from flow's own field."""
+    nx, ny, nz = s.cells
+    if COMM is not None and s.block_origin()[2] + nz < 24:
+        return total(0.0)
+    return total(host(c._fv("w"))[c.g:c.g + nx, c.g:c.g + ny, c.g + nz])
+
+
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+def test_a_second_evaluation_sees_the_outlet_too():
+    """Between two steps, and in the next step: the exchange of flow's velocity wraps the opposite side of the
+    box, here a wall, into the outlet face, and whoever comes later must still find flow's value there."""
+    s, c = outlet()
+    for _ in range(5):
+        c.step()
+    velocity = [evaluate(c) for _ in range(3)]
+    assert leaving(s, c) == pytest.approx(4 * 24, rel=1e-5)   # what comes in at -x
+    for _ in range(2):
+        c.step()
+        velocity.append(seen(c))
+    assert velocity == pytest.approx([LAST_CELL] * 5, abs=1e-5)
+
+
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+@pytest.mark.parametrize("porous", (True, False))
+def test_an_evaluation_between_two_steps_does_not_touch_the_gas(porous):
+    """Bit for bit: flow's next steps are those without it."""
+    fields = []
+    for extra in (0, 2):
+        s, c = outlet(porous=porous)
+        for _ in range(4):
+            c.step()
+            for _ in range(extra):
+                evaluate(c)
+        fields.append([s.get_u(), s.get_v(), s.get_w(), s.get_p()])
+    assert largest([largest(a - b) for a, b in zip(*fields)]) == 0.0
+
+
 # ---- a closed box ---------------------------------------------------------------------------------
 
 def closed_box(dt=0.1, steps=200, porous=False, implicit_drag=True, gravity=0.01, mu=0.01):

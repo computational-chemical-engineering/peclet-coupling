@@ -558,20 +558,20 @@ class CfdDem:
         The ghosts are filled like those of eps, because the deposit in them is folded the same way: the
         wrapped or the neighbor's cell, the cell at the boundary itself on a non-periodic side. The upper
         face of the last cell is a ghost of flow. On a periodic or rank side the exchange fills it. On a
-        non-periodic side the exchange would wrap it to the opposite side, so the value that flow left
-        there (wall, inflow or outflow) is taken before; until flow has made a step on this block it has
-        left none, and the wrapped value stands in."""
+        non-periodic side it holds the value that flow left there (wall, inflow or outflow), which the
+        exchange wraps to the opposite side: it is put back at once, for this mean and for whoever reads
+        flow's field next. Until flow has made a step on this block it has left none, and the wrapped
+        value stands in."""
         g, dims, gdims = self.g, (self.nx, self.ny, self.nz), (self.gnx, self.gny, self.gnz)
         faces = [self._fv(name) for name in _FACE_VELOCITY]
         outer = {a: faces[a][_sl(a, dims[a] + g)].copy() for a in range(3)
                  if self._outer_faces and not self.periodic[a] and self._blo[a] + dims[a] == gdims[a]}
         for name in _FACE_VELOCITY:
             self._diag.exchange_field(name)
+        for a, face in outer.items():
+            faces[a][_sl(a, dims[a] + g)] = face
         cells = [self._fv(name) for name in _CELL_VELOCITY] if self.mpi else self._ucell
         self._c.cell_velocity(*faces, *cells, self.ex, self.ey, self.ez, g, self._staggered)
-        for a, face in outer.items():
-            last = _sl(a, dims[a] + g - 1)
-            cells[a][last] = 0.5 * (faces[a][last] + face)
         for a, cell in enumerate(cells):
             if not self.mpi:
                 self._fill(cell)
