@@ -36,6 +36,11 @@ belongs to the lowest grains and does not grow with the bed: in a bed of 10 cell
 vessel 10 cells wide, floor and walls carry 10 %. A cylinder this narrow also takes in less gas than the
 inflow velocity times its cross-section: 79 % here, 99 % at a radius of 8 cells.
 
+The drag is the pressure drop times an area, and that area is the one of whole cells: flow takes the drag from
+every cell whose center lies in the vessel. Here these are 16 cells, where the circle has 19.6 (0.81), in the
+vessel 10 cells wide 80 against 78.5 (1.019): with pi R^2 the drag there seems to exceed the pressure drop, by
+0.012 of the weight. Over the open cells the two agree here within 0.1 % (`pressure_drop` in the output).
+
 The numbers of this example before December 2026 (dp 0.2, mu 0.05, g 2e-3, rho_p 40, U 0.08 to 0.30 in
 units of their own) did not describe a fluidized bed: the minimum fluidization velocity is 5.3e-5 and a
 single grain falls at 3.5e-3, so the gas was 1500 times too fast and threw the grains against the lid.
@@ -219,6 +224,19 @@ def drag_over_weight(cpl, P, npart, comm=None):
     return f / (npart * P.rho_p * np.pi / 6.0 * P.dp ** 3 * P.g)
 
 
+def pressure_drop_over_weight(s, P, npart, comm=None):
+    """The pressure drop between the lowest and the highest layer of cells, times the area of the open cells of the
+    vessel (center inside the radius P.R), over the weight of the grains."""
+    x, y, z = (np.asarray(c) for c in s.cell_centers())
+    open_cell = np.hypot(*np.meshgrid(x - P.extent[0] / 2.0, y - P.extent[1] / 2.0, indexing="ij")) < P.R
+    h, p = s.spacing[2], s.get_p()
+    low, high = (p[open_cell][:, np.isclose(z, at)].sum() for at in (0.5 * h, P.extent[2] - 0.5 * h))
+    drop = low - high
+    if comm is not None:
+        drop = comm.allreduce(drop)
+    return drop * h * h / (npart * P.rho_p * np.pi / 6.0 * P.dp ** 3 * P.g)
+
+
 def mean_velocity(d, npart, comm=None):
     """The mean vertical velocity of all grains."""
     v = float(np.asarray(d.get_velocities())[:, 2].astype(np.float64).sum())
@@ -227,28 +245,31 @@ def mean_velocity(d, npart, comm=None):
 
 def run(P=Params(), comm=None):
     """Run the bed and return its means after the first `P.skip` steps, a dict: `height` above the
-    distributor, `drag` and `load` over the weight of the grains. The load of floor and walls follows from
-    the momentum of the grains: load = weight - drag + d(momentum)/dt."""
+    distributor, `drag`, `load` and `pressure_drop` (times the open cells) over the weight of the grains. The load
+    of floor and walls follows from the momentum of the grains: load = weight - drag + d(momentum)/dt."""
     rank = comm.Get_rank() if comm is not None else 0
     s, d, cpl, npart = build(P, comm)
     if rank == 0:
         print(f"fluidized bed: {npart} grains, dp={P.dp:g} m (cell/dp={s.spacing[0] / P.dp:.0f}), R={P.R:g} m, "
               f"U={P.U_in:g} m/s = {P.U_in / minimum_fluidization_velocity(P):.2f} U_mf, Gidaspow drag", flush=True)
-    height, drag, load, v0 = [], [], [], 0.0
+    height, drag, load, drop, v0 = [], [], [], [], 0.0
     for i in range(P.steps):
         cpl.step()
         v = mean_velocity(d, npart, comm)
         height.append(bed_height(d, P, comm))
         drag.append(drag_over_weight(cpl, P, npart, comm))
         load.append(1.0 - drag[-1] + (v - v0) / (P.fluid_dt * P.g))
+        drop.append(pressure_drop_over_weight(s, P, npart, comm))
         v0 = v
         if rank == 0 and (i % 50 == 0 or i == P.steps - 1):
             print(f"  t={(i + 1) * P.fluid_dt:.3f} s: bed height={height[-1] * 1e3:6.2f} mm  "
                   f"drag/weight={drag[-1]:.2f}  floor and walls={load[-1]:.2f}", flush=True)
-    out = {"height": np.mean(height[P.skip:]), "drag": np.mean(drag[P.skip:]), "load": np.mean(load[P.skip:])}
+    out = {"height": np.mean(height[P.skip:]), "drag": np.mean(drag[P.skip:]), "load": np.mean(load[P.skip:]),
+           "pressure_drop": np.mean(drop[P.skip:])}
     if rank == 0:
         print(f"MEAN after {P.skip * P.fluid_dt:.3f} s: bed height {out['height'] * 1e3:.2f} mm, drag/weight {out['drag']:.3f}, "
-              f"floor and walls {out['load']:.3f}, sum {out['drag'] + out['load']:.3f}", flush=True)
+              f"floor and walls {out['load']:.3f}, sum {out['drag'] + out['load']:.3f}; pressure drop x area / weight "
+              f"{out['pressure_drop']:.3f}", flush=True)
     return out
 
 

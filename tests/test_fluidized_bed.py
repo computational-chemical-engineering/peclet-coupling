@@ -1,6 +1,13 @@
 """The bed of examples/fluidized_bed.py is a fluidized bed: a slow test, 2 to 3 minutes.
 
-Three limits, wide on purpose, in means over the run after its start:
+The drag is the pressure drop times the area of the open cells, within 0.3 %, in means over the run after its
+start. This limit sees where the drag reads the gas velocity: the ratio is 0.999 with the mean of the two faces
+of a cell, 1.008 with the lower face alone and 0.988 with the upper one. The area is that of whole cells, because
+flow charges the drag to every cell whose center lies in the vessel: 16 cells here, where the circle has 19.6. In
+a vessel 10 cells wide it is 80 against 78.5, a factor 1.0186, and with pi R^2 the drag there seems to exceed the
+pressure drop by 0.012 of the weight.
+
+Three more limits, wide on purpose:
 - the drag is 0.6 to 1.02 of the weight: the gas carries the bed. With the numbers that the example had
   before (U = 1500 U_mf) it was 660 weights in the second step;
 - floor and walls carry between -0.02 and 0.4 of it: the lid does not hold the bed down;
@@ -30,6 +37,7 @@ def test_the_gas_carries_the_bed():
     P = type("Params", (example.Params,), {"fluid_dt": 1.0e-3, "dem_substeps": 5, "steps": 475, "skip": 75})
     assert 1.5 < P.U_in / example.minimum_fluidization_velocity(P) < 2.5
     r = example.run(P())
+    assert abs(r["drag"] / r["pressure_drop"] - 1.0) < 0.003, r
     assert abs(r["drag"] + r["load"] - 1.0) < 0.05, r
     assert 0.6 < r["drag"] < 1.02, r
     assert -0.02 < r["load"] < 0.4, r
