@@ -89,7 +89,9 @@ order in `fluid_dt` and vanishes in a steady state.
   `flow/doc/porous_drag_scheme.md`. The pressure-force split is **Model B**: the gas carries the full
   `−∇p`, the particles get drag + gravity, and the literature (Model-A) drag closures are converted
   once inside the kernel, `β_B = β_A/ε` (`model_b` flag). Gas convection (implicit FOU + explicit
-  deferred-correction TVD) is enabled by the driver by default (`advection=True`).
+  deferred-correction TVD) is enabled by the driver by default (`advection=True`). It needs flow's
+  cut-cell pressure operator: set an immersed body with `flow.set_solid(phi, True)`. A body set without that
+  operator raises `ValueError`; a box without a body gets the operator from the driver.
 - **`porous=False` — dilute simplification.** The fluid stays incompressible (`div u = 0`); ε enters
   the drag correlation only. Cheap and validated dilute→moderate. Note this is *not* "Model B":
   Models A and B both use the full continuity and differ only in the `−ε∇p` vs `−∇p` split.
@@ -158,7 +160,10 @@ Both cases pass identically on **host-openmp and CUDA (RTX 5080)**:
 - **`test_mpi_momentum_exchange.py`** — gas and grains exchange the same momentum: the drag on uniform and
   uneven fixed beds is the pressure drop times the area to **2e-5** along x, y and z (0.984 to 1.014 before
   December 2026), on np = 1/2/4; the balance of one evaluation with walls, an immersed solid, both drag
-  forms, `porous` or not, and the cell-centered solver to 1e-6; a closed box with falling grains.
+  forms, `porous` or not, and the cell-centered solver to 1e-6; the velocity seen in the last cell at an
+  outlet and at an inlet with a profile, in every evaluation; a closed box with falling grains.
+- **`test_fluidized_bed.py`** — the bed of `examples/fluidized_bed.py`: the drag is the pressure drop times the
+  area of the open cells within 0.3 %, and the gas carries the bed.
 - P2G/G2P conservation + the gather/scatter adjoint identity: `core` `test_particle_grid` (host + CUDA).
 
 ## Multi-rank coupling
