@@ -38,7 +38,7 @@ def host(a):
 
 def gas(cells, dt, bcs=(), sdf=None, body=(0.0, 0.0, 0.0), cls=peclet.flow.Solver, cutcell=True):
     """This rank's part of a gas in cells of size 1; `bcs`: arguments of set_domain_bc; `sdf(x, y, z)`: a solid,
-    with cut cells or as a staircase."""
+    with cut cells or as a staircase. Neither `sdf` nor `cutcell`: no geometry."""
     if COMM is None:
         s = cls(*cells)
     else:
@@ -53,9 +53,9 @@ def gas(cells, dt, bcs=(), sdf=None, body=(0.0, 0.0, 0.0), cls=peclet.flow.Solve
         s.init_mpi(*cells)
     x = np.meshgrid(*s.cell_centers(), indexing="ij")
     phi = np.full(x[0].shape, 10.0) if sdf is None else sdf(*x)
-    if sdf is None:
+    if sdf is None and cutcell:
         s.set_pressure_geometry(np.asfortranarray(phi))
-    else:
+    elif sdf is not None:
         s.set_solid(np.asfortranarray(phi), cutcell)
     return s
 
@@ -207,6 +207,49 @@ def test_one_evaluation_takes_from_the_gas_what_the_grains_get(case):
     if c.porous:
         stokes = np.linalg.norm(drag, axis=1) / np.linalg.norm(slip, axis=1)
     assert largest(drag - stokes[:, None] * slip) <= 1e-6 * largest(drag)
+
+
+def ball(x, y, z):
+    """In a corner of the box of 16 cells: on several ranks the block of one of them holds it."""
+    return np.sqrt((x - 3.0) ** 2 + (y - 3.0) ** 2 + (z - 3.0) ** 2) - 2.0
+
+
+def coupled(s, **options):
+    """The gas of 16 cells with one grain."""
+    d, _ = grains(s, (16, 16, 16), [(12.5, 12.5, 12.5)], (True, True, True), 0.3)
+    return CfdDem(s, d, fluid_dt=0.1, mu=MU, rho=RHO, radius=0.3, move_particles=False, **options)
+
+
+def solid_cells(s):
+    return total(s.get_field("sdf") < 0.0)
+
+
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+def test_a_body_without_cut_cells_is_refused_in_a_porous_gas():
+    """porous=True needs the cut-cell pressure operator. The driver installs it with a geometry of fluid alone
+    where flow has none, and so it erased a body set with set_solid(phi): the gas went through it. It raises on
+    every rank, and leaves flow as it was."""
+    s = gas((16, 16, 16), 0.1, sdf=ball, cutcell=False)
+    before = solid_cells(s), s.field_names(), s.has_cutcell_pressure()
+    assert before[0] > 0
+    with pytest.raises(ValueError, match=r"set_solid\(phi, True\)"):
+        coupled(s)
+    assert (solid_cells(s), s.field_names(), s.has_cutcell_pressure()) == before
+    coupled(s, porous=False)
+    assert solid_cells(s) == before[0]
+
+
+@pytest.mark.filterwarnings("ignore:CfdDem. the coarsest cell")
+def test_a_body_with_cut_cells_stays_and_a_box_without_a_body_gets_its_operator():
+    s = gas((16, 16, 16), 0.1, sdf=ball)
+    n = solid_cells(s)
+    coupled(s).step()
+    assert solid_cells(s) == n > 0
+    for sdf in (None, lambda x, y, z: 0.0 * x + 10.0):   # no geometry at all, and one of fluid alone
+        s = gas((16, 16, 16), 0.1, sdf=sdf, cutcell=False)
+        assert not s.has_cutcell_pressure()
+        coupled(s).step()
+        assert s.has_cutcell_pressure() and solid_cells(s) == 0
 
 
 # ---- the velocity that the drag sees --------------------------------------------------------------

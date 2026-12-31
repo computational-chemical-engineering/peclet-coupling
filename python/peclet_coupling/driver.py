@@ -114,7 +114,9 @@ class CfdDem:
     Raises
     ------
     ValueError
-        If `flow.spacing` is anisotropic, or an argument is outside the range stated above.
+        If `flow.spacing` is anisotropic, or an argument is outside the range stated above; or if
+        `porous` is `True` and `flow` holds an immersed body set without the cut-cell pressure operator
+        (`set_solid(phi)`): set it with `set_solid(phi, True)`.
     TypeError
         If `flow`/`dem` is not a solver/simulation, a number or flag has the wrong kind (a string
         flag is refused: `bool("no")` is True), or `periodic`/`gravity` is not a 3-sequence.
@@ -278,7 +280,10 @@ class CfdDem:
         # (add-reduce) halo instead of the NumPy periodic fold. Detected from the flow MPI module +
         # world size (an unusable mpi4py on more than one rank raises); single-rank keeps the
         # validated NumPy fold/fill path byte-for-byte.
-        self.mpi = _checks.num_ranks("CfdDem", flow) > 1
+        ranks = _checks.num_ranks("CfdDem", flow)
+        self.mpi = ranks > 1
+        # Before anything changes in flow: porous=True on a flow without the operator that it needs (below).
+        all_fluid = self.porous and _checks.porous_geometry("CfdDem", flow, ranks)
         self._org = [float(v) for v in getattr(flow, "origin", (0.0, 0.0, 0.0))]
         gnx, gny, gnz = flow.global_cells if self.mpi else tuple(flow.cells)
         self.gnx, self.gny, self.gnz = gnx, gny, gnz
@@ -306,8 +311,9 @@ class CfdDem:
             # set_pressure_geometry) has no such operator, and flow would silently solve plain
             # div(u)=0 — the gas never accelerates to the interstitial velocity in the bed and the
             # drag is far too weak to fluidize. Auto-install an all-fluid geometry in that case
-            # (flow's project() now also throws rather than silently degrade).
-            if hasattr(flow, "has_cutcell_pressure") and not flow.has_cutcell_pressure():
+            # (flow's project() now also throws rather than silently degrade). An immersed body
+            # without that operator was refused above: this geometry would erase it.
+            if all_fluid:
                 allfluid = np.full((self.nx, self.ny, self.nz), 1e6, dtype=np.float64)
                 flow.set_pressure_geometry(allfluid.flatten(order="F"))
             flow.set_porous_continuity(True)  # projection enforces d(eps)/dt + div(eps u) = 0

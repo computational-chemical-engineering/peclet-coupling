@@ -116,6 +116,24 @@ def velocity_on_faces(who, flow):
                     f"velocities are, got {type(flow).__name__}")
 
 
+def porous_geometry(who, flow, ranks):
+    """The volume-averaged gas needs flow's cut-cell pressure operator. Whether flow lacks it: the caller then
+    installs a geometry of fluid alone. That would erase a body of flow without cut cells, so such a body raises,
+    on every rank (`ranks` of them), also where another one's block holds it."""
+    if flow.has_cutcell_pressure():
+        return False
+    body = bool((np.asarray(flow.get_field("sdf")) < 0.0).any())
+    if ranks > 1:
+        from mpi4py import MPI
+        body = MPI.COMM_WORLD.allreduce(body, op=MPI.LOR)
+    if body:
+        raise ValueError(
+            f"{who}: porous=True needs flow's cut-cell pressure operator, and flow holds an immersed body "
+            "without it (set_solid(phi) builds none unless asked). Set the body with set_solid(phi, True), "
+            "or set_solid_from_scene(True), before the driver; or pass porous=False.")
+    return True
+
+
 def simulation(who, dem):
     """A peclet.dem.Simulation (duck-typed on what the drivers call first)."""
     if not all(hasattr(dem, a) for a in ("num_particles", "set_dt", "get_positions")):
