@@ -555,42 +555,53 @@ class CfdDem:
             if lo[a] + dims[a] == gdims[a]:
                 f[_sl(a, dims[a] + g)] = f[_sl(a, dims[a] + g - 1)]
 
+    def _outer_faces_at(self):
+        """The upper faces of the last cells, `{axis: index}`, where this block ends at a non-periodic side."""
+        blocks = zip(self._blo, (self.nx, self.ny, self.nz), (self.gnx, self.gny, self.gnz))
+        return {a: _sl(a, n + self.g) for a, (lo, n, gn) in enumerate(blocks)
+                if self._staggered and not self.periodic[a] and lo + n == gn}
+
+    def _exchange_velocity(self):
+        """flow's velocity `[u, v, w]` with its ghosts filled. The exchange wraps the opposite side of the box
+        into the outer faces of a non-periodic side, where flow keeps a value of its own (wall, inflow or
+        outflow): it is put back, for the drag and for whoever reads flow's field next."""
+        faces = [self._fv(name) for name in _FACE_VELOCITY]
+        outer = {a: (at, faces[a][at].copy()) for a, at in self._outer_faces_at().items()}
+        for name in _FACE_VELOCITY:
+            self._diag.exchange_field(name)
+        for a, (at, face) in outer.items():
+            faces[a][at] = face
+        return faces
+
     def _update_cell_velocity(self):
         """The gas velocity at the cell centers, from flow's fields of now: `[u, v, w]` with one ghost
         layer. On the staggered grid it is the mean of the two faces of the cell: flow takes the drag on
         a face with the mean coefficient of its two cells, so this velocity, gathered with the weights
-        that deposit the coefficient, gives the grains what the gas loses.
-
-        The ghosts are filled like those of eps, because the deposit in them is folded the same way: the
-        wrapped or the neighbor's cell, the cell at the boundary itself on a non-periodic side. The upper
-        face of the last cell is a ghost of flow. On a periodic or rank side the exchange fills it. On a
-        non-periodic side it holds the value that flow left there (wall, inflow or outflow), which the
-        exchange wraps to the opposite side: it is put back at once, for this mean and for whoever reads
-        flow's field next. Until the driver has made a step on this block that value may be missing (flow does
-        not say), and the lower face of the cell stands in."""
-        g, dims, gdims = self.g, (self.nx, self.ny, self.nz), (self.gnx, self.gny, self.gnz)
-        faces = [self._fv(name) for name in _FACE_VELOCITY]
-        outer = {a: faces[a][_sl(a, dims[a] + g)].copy() for a in range(3)
-                 if self._staggered and not self.periodic[a] and self._blo[a] + dims[a] == gdims[a]}
-        for name in _FACE_VELOCITY:
-            self._diag.exchange_field(name)
-        for a, face in outer.items():
-            faces[a][_sl(a, dims[a] + g)] = face
+        that deposit the coefficient, gives the grains what the gas loses. The upper face of the last cell
+        is a ghost of flow (_exchange_velocity). On a non-periodic side flow may have none until the driver
+        has made a step on this block, and flow does not say: the lower face of the cell stands in."""
+        faces = self._exchange_velocity()
         cells = [self._fv(name) for name in _CELL_VELOCITY] if self.mpi else self._ucell
-        self._c.cell_velocity(*faces, *cells, self.ex, self.ey, self.ez, g, self._staggered)
+        self._c.cell_velocity(*faces, *cells, self.ex, self.ey, self.ez, self.g, self._staggered)
         if not self._outer_faces:
-            for a in outer:
-                last = _sl(a, dims[a] + g - 1)
+            for a in self._outer_faces_at():
+                last = _sl(a, (self.nx, self.ny, self.nz)[a] + self.g - 1)
                 cells[a][last] = faces[a][last]
-        for a, cell in enumerate(cells):
-            if not self.mpi:
+        self._fill_cell_velocity(cells)
+        return cells
+
+    def _fill_cell_velocity(self, cells):
+        """The ghosts, like those of eps, because the deposit in them is folded the same way: the wrapped or
+        the neighbor's cell, the cell at the boundary itself on a non-periodic side."""
+        if not self.mpi:
+            for cell in cells:
                 self._fill(cell)
-                continue
+            return
+        for a, cell in enumerate(cells):
             # The neighbors' cells at the outer face: flow knows an inlet profile over its own block only.
             if self._staggered and not self.periodic[a]:
                 self._diag.exchange_field(_CELL_VELOCITY[a])
             self._fill_domain(cell)
-        return cells
 
     def update_void_fraction(self, pos):
         """Deposit particle volumes onto the fluid grid and derive the void fraction `eps`.
